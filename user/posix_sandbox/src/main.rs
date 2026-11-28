@@ -33,7 +33,7 @@ impl PosixSandbox {
 
     fn open(&mut self, path: &str) -> Result<usize, i32> {
         let data: &'static [u8] = match path {
-            "/etc/motd" => b"Flux Ring-3 POSIX Sandbox (0 bytes of POSIX in Ring 0)",
+            "/etc/motd" => b"Ferrule Ring-3 POSIX Sandbox (0 bytes of POSIX in Ring 0)",
             "/dev/null" => b"",
             _ => return Err(-2), // ENOENT
         };

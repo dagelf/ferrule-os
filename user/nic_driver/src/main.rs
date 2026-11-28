@@ -429,10 +429,10 @@ pub extern "C" fn _start() -> ! {
         // Flow A: TCP 3-way handshake + HTTP payload + FIN (bidirectional!)
         (10, client_ip, server_ip, 6, 54321, 80, 0x02, b""),                  // SYN
         (11, server_ip, client_ip, 6, 80, 54321, 0x12, b""),                  // SYN+ACK (reverse!)
-        (12, client_ip, server_ip, 6, 54321, 80, 0x18, b"GET /flux HTTP/1.1"), // PSH+ACK + data
+        (12, client_ip, server_ip, 6, 54321, 80, 0x18, b"GET /ferrule HTTP/1.1"), // PSH+ACK + data
         (13, server_ip, client_ip, 6, 80, 54321, 0x11, b""),                  // FIN+ACK
         // Flow B: UDP bidirectional DNS query + response
-        (14, client_ip, dns_ip, 17, 12345, 53, 0, b"dns:query:flux.os"),
+        (14, client_ip, dns_ip, 17, 12345, 53, 0, b"dns:query:ferrule.os"),
         (15, dns_ip, client_ip, 17, 53, 12345, 0, b"dns:reply:10.0.2.99"),
         // Flow C: Blocked Telnet port 23 -> Conntrack policy DROP (never reaches POSIX!)
         (16, client_ip, server_ip, 6, 40000, 23, 0x02, b"telnet-probe"),

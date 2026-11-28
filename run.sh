@@ -23,15 +23,15 @@ cp target/x86_64-unknown-none/release/fault_probe target/user/fault_probe.elf
 echo "==> Building hardened Ring 0 microkernel..."
 RUSTFLAGS="$KERNEL_RUSTFLAGS" cargo build --release -p kernel
 
-objcopy -O elf32-i386 target/x86_64-unknown-none/release/kernel target/flux-kernel.elf
+objcopy -O elf32-i386 target/x86_64-unknown-none/release/kernel target/ferrule-kernel.elf
 
-echo "==> Booting Flux in QEMU (q35 + Intel VT-d IOMMU + NX/W^X/SMEP/SMAP + LAPIC + virtio-net)..."
+echo "==> Booting Ferrule in QEMU (q35 + Intel VT-d IOMMU + NX/W^X/SMEP/SMAP + LAPIC + virtio-net)..."
 set +e
 qemu-system-x86_64 \
     -machine q35,kernel-irqchip=split \
     -cpu max \
     -device intel-iommu,aw-bits=39 \
-    -kernel target/flux-kernel.elf \
+    -kernel target/ferrule-kernel.elf \
     -m 128M \
     -nographic \
     -no-reboot \
