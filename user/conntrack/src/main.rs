@@ -86,7 +86,7 @@ fn build_initial_ruleset() -> RuleSet {
         dst_port_max: 443,
         action: Verdict::Allow,
     });
-    // 4. Allow new DNS (UDP :53)
+    // 4. Allow new DNS (UDP :53) and ICMP (proto=1)
     rs.push(FirewallRule {
         src_net: 0,
         src_mask: 0,
@@ -96,6 +96,17 @@ fn build_initial_ruleset() -> RuleSet {
         state_mask: STATE_NEW,
         dst_port_min: 53,
         dst_port_max: 53,
+        action: Verdict::Allow,
+    });
+    rs.push(FirewallRule {
+        src_net: 0,
+        src_mask: 0,
+        dst_net: 0x0A00_0200,
+        dst_mask: 0xFFFF_FF00,
+        proto: 1,
+        state_mask: STATE_ANY,
+        dst_port_min: 0,
+        dst_port_max: 65535,
         action: Verdict::Allow,
     });
     // 5. Implicit default-deny for everything else
@@ -213,7 +224,12 @@ pub extern "C" fn _start() -> ! {
 
             let (verdict, fw_gen) = firewall.evaluate(src_ip, dst_ip, proto, dst_port, state);
 
-            let proto_str = if proto == 6 { "TCP" } else { "UDP" };
+            let proto_str = match proto {
+                6 => "TCP",
+                17 => "UDP",
+                1 => "ICMP",
+                _ => "IP",
+            };
             uprintln!(
                 "[CT  R3] slot={} {} {}:{} -> {}:{} | shard={} flow={:#x} pkts={} state={} fw_gen={} -> {}",
                 slot_idx,

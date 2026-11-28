@@ -318,6 +318,64 @@ fn write_ipv4_frame(
     (14 + ip_total_len) as u16
 }
 
+fn inet_checksum(data: &[u8]) -> u16 {
+    let mut sum = 0u32;
+    let mut i = 0;
+    while i + 1 < data.len() {
+        sum += u16::from_be_bytes([data[i], data[i + 1]]) as u32;
+        i += 2;
+    }
+    if i < data.len() {
+        sum += (data[i] as u32) << 8;
+    }
+    while (sum >> 16) != 0 {
+        sum = (sum & 0xFFFF) + (sum >> 16);
+    }
+    !(sum as u16)
+}
+
+fn write_icmp_echo_request(
+    buf: &mut [u8],
+    src_mac: [u8; 6],
+    dst_mac: [u8; 6],
+    src_ip: [u8; 4],
+    dst_ip: [u8; 4],
+    id: u16,
+    seq: u16,
+    payload: &[u8],
+) -> usize {
+    buf[..VIRTIO_NET_HDR_LEN].fill(0);
+    let eth = &mut buf[VIRTIO_NET_HDR_LEN..];
+    eth[0..6].copy_from_slice(&dst_mac);
+    eth[6..12].copy_from_slice(&src_mac);
+    eth[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
+
+    let ip_total_len = (20 + 8 + payload.len()) as u16;
+    let ip = &mut eth[14..34];
+    ip.fill(0);
+    ip[0] = 0x45;
+    ip[2..4].copy_from_slice(&ip_total_len.to_be_bytes());
+    ip[4..6].copy_from_slice(&id.to_be_bytes());
+    ip[8] = 64; // TTL
+    ip[9] = 1; // ICMP
+    ip[12..16].copy_from_slice(&src_ip);
+    ip[16..20].copy_from_slice(&dst_ip);
+    let ip_csum = inet_checksum(ip);
+    ip[10..12].copy_from_slice(&ip_csum.to_be_bytes());
+
+    let icmp = &mut eth[34..34 + 8 + payload.len()];
+    icmp[0] = 8; // Echo Request
+    icmp[1] = 0;
+    icmp[2..4].fill(0);
+    icmp[4..6].copy_from_slice(&id.to_be_bytes());
+    icmp[6..8].copy_from_slice(&seq.to_be_bytes());
+    icmp[8..8 + payload.len()].copy_from_slice(payload);
+    let icmp_csum = inet_checksum(icmp);
+    icmp[2..4].copy_from_slice(&icmp_csum.to_be_bytes());
+
+    VIRTIO_NET_HDR_LEN + 14 + ip_total_len as usize
+}
+
 #[no_mangle]
 #[link_section = ".text.entry"]
 pub extern "C" fn _start() -> ! {
@@ -387,14 +445,15 @@ pub extern "C" fn _start() -> ! {
             arp_len
         );
 
-        let mut got_hw_rx = false;
+        let mut gw_mac: Option<[u8; 6]> = None;
         for _ in 0..200 {
             if let Some((slot_id, dma_len)) = n.poll_rx() {
                 let eth_len = (dma_len as usize).saturating_sub(VIRTIO_NET_HDR_LEN) as u16;
-                let etype = u16::from_be_bytes([
-                    pool.slots[slot_id as usize].data[VIRTIO_NET_HDR_LEN + 12],
-                    pool.slots[slot_id as usize].data[VIRTIO_NET_HDR_LEN + 13],
-                ]);
+                let frame = &pool.slots[slot_id as usize].data[VIRTIO_NET_HDR_LEN..];
+                let etype = u16::from_be_bytes([frame[12], frame[13]]);
+                let mut src_mac = [0u8; 6];
+                src_mac.copy_from_slice(&frame[6..12]);
+                gw_mac = Some(src_mac);
                 uprintln!(
                     "[NIC R3] hardware DMA RX into dual-mapped slot={} len={} ethertype={:#06x} (zero-copy!)",
                     slot_id,
@@ -409,12 +468,50 @@ pub extern "C" fn _start() -> ! {
                     flags: 1, // HW DMA
                     cookie: 0xAA00,
                 });
-                got_hw_rx = true;
                 break;
             }
             sys_yield();
         }
-        if !got_hw_rx {
+        if let Some(gmac) = gw_mac {
+            let icmp_len = write_icmp_echo_request(
+                &mut pool.slots[33].data,
+                mac,
+                gmac,
+                [10, 0, 2, 15],
+                [10, 0, 2, 2],
+                0x4652,
+                1,
+                b"ferrule-ping-v1",
+            );
+            n.send_slot(pool, 33, icmp_len as u32);
+            uprintln!(
+                "[NIC R3] transmitted real ICMP Echo Request ({}B) to 10.0.2.2 via virtio-net DMA slot=33",
+                icmp_len
+            );
+            for _ in 0..200 {
+                if let Some((slot_id, dma_len)) = n.poll_rx() {
+                    let eth_len = (dma_len as usize).saturating_sub(VIRTIO_NET_HDR_LEN) as u16;
+                    let frame = &pool.slots[slot_id as usize].data[VIRTIO_NET_HDR_LEN..];
+                    let etype = u16::from_be_bytes([frame[12], frame[13]]);
+                    uprintln!(
+                        "[NIC R3] hardware DMA RX ICMP Echo Reply into dual-mapped slot={} len={} ethertype={:#06x} (zero-copy!)",
+                        slot_id,
+                        eth_len,
+                        etype
+                    );
+                    pool.nic_rx_count.fetch_add(1, Ordering::Relaxed);
+                    let _ = pool.rx_to_ct.try_push(PacketDesc {
+                        slot_idx: slot_id,
+                        eth_offset: VIRTIO_NET_HDR_LEN as u16,
+                        eth_len,
+                        flags: 1, // HW DMA
+                        cookie: 0xAA01,
+                    });
+                    break;
+                }
+                sys_yield();
+            }
+        } else {
             uprintln!("[NIC R3] (no SLIRP ARP reply within poll window; continuing with flow suite)");
         }
     }
