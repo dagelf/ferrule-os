@@ -33,6 +33,7 @@ pub extern "C" fn kmain() -> ! {
     apic::init();
     iommu::probe_virtio_net();
     iommu::init_vtd();
+    mm::mark_kernel_baseline();
 
     proc::spawn("nic_driver", NIC_DRIVER_ELF, true);
     proc::spawn("conntrack", CONNTRACK_ELF, false);

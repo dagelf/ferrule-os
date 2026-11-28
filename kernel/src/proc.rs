@@ -3,6 +3,7 @@ use kernel_model::{CNodeTable, ObjKind, RIGHT_CONSOLE, RIGHT_DMA, RIGHT_IO_PORT}
 use shared::PAGE_SIZE;
 
 use crate::apic;
+use crate::boot;
 use crate::elf;
 use crate::gdt::{self, USER_CS, USER_DS};
 use crate::iommu;
@@ -193,9 +194,12 @@ pub fn load_cr3(cr3: u64) {
 pub fn kill_current_and_schedule(frame: &mut TrapFrame, code: u64) {
     unsafe {
         let cur = CURRENT_IDX;
+        let old_cr3 = PROCS[cur].cr3;
         PROCS[cur].state = ProcState::Killed;
         PROCS[cur].exit_code = code;
         cnodes().clear_proc(cur);
+        load_cr3(boot::boot_pml4_phys());
+        mm::destroy_user_address_space(cur, old_cr3);
         schedule_next(frame);
     }
 }
@@ -205,11 +209,14 @@ pub fn schedule(frame: &mut TrapFrame, exiting: bool, exit_code: u64) {
         let cur = CURRENT_IDX;
         PROCS[cur].frame = *frame;
         if exiting {
+            let old_cr3 = PROCS[cur].cr3;
             PROCS[cur].state = ProcState::Exited;
             PROCS[cur].exit_code = exit_code;
             cnodes().clear_proc(cur);
+            load_cr3(boot::boot_pml4_phys());
+            mm::destroy_user_address_space(cur, old_cr3);
             kprintln!(
-                "[RING0] pid={} ({}) exited with code {}",
+                "[RING0] pid={} ({}) exited with code {} (address space reclaimed)",
                 PROCS[cur].pid,
                 PROCS[cur].name,
                 exit_code
@@ -234,6 +241,14 @@ unsafe fn schedule_next(frame: &mut TrapFrame) {
 
     kprintln!("[RING0] LAPIC preemption ticks observed: {}", apic::ticks());
     iommu::report_status();
+    let (active_user, reclaimed, free_frames) = mm::memory_stats();
+    kprintln!(
+        "[RING0] memory summary: reclaimed_frames={} active_user_frames={} free_frames={}",
+        reclaimed,
+        active_user,
+        free_frames
+    );
+    assert!(active_user == 0, "physical frame leak detected!");
     kprintln!("[RING0] all Ring 3 services finished cleanly — halting VM");
     qemu_exit(0x10);
 }

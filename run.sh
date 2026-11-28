@@ -4,8 +4,36 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 cd "$ROOT"
 
-echo "==> Running host verification & invariant tests for kernel_model (zero unsafe)..."
-cargo test -p kernel_model --target x86_64-unknown-linux-gnu
+HOST_TARGET="$(rustc -vV | awk '/^host:/ {print $2}')"
+
+echo "==> Running host verification & invariant tests for kernel_model ($HOST_TARGET, zero unsafe)..."
+cargo test -p kernel_model --target "$HOST_TARGET"
+
+if command -v cargo-kani >/dev/null 2>&1; then
+    echo "==> Running Kani bounded model checking proofs for kernel_model..."
+    CARGO_BUILD_TARGET="$HOST_TARGET" cargo kani -p kernel_model
+else
+    echo "==> Skipping Kani proofs (install via: cargo install --locked kani-verifier && cargo kani setup)"
+fi
+
+OBJCOPY=""
+for candidate in objcopy llvm-objcopy rust-objcopy x86_64-elf-objcopy; do
+    if command -v "$candidate" >/dev/null 2>&1; then
+        OBJCOPY="$candidate"
+        break
+    fi
+done
+if [ -z "$OBJCOPY" ]; then
+    # Fallback to rustup's bundled llvm-objcopy if llvm-tools is installed
+    SYSROOT="$(rustc --print sysroot)"
+    BUNDLED="$(find "$SYSROOT" -name llvm-objcopy 2>/dev/null | head -n 1 || true)"
+    if [ -n "$BUNDLED" ]; then
+        OBJCOPY="$BUNDLED"
+    else
+        echo "ERROR: objcopy/llvm-objcopy not found (on macOS: brew install llvm or rustup component add llvm-tools)" >&2
+        exit 1
+    fi
+fi
 
 mkdir -p target/user
 
@@ -23,7 +51,7 @@ cp target/x86_64-unknown-none/release/fault_probe target/user/fault_probe.elf
 echo "==> Building hardened Ring 0 microkernel..."
 RUSTFLAGS="$KERNEL_RUSTFLAGS" cargo build --release -p kernel
 
-objcopy -O elf32-i386 target/x86_64-unknown-none/release/kernel target/ferrule-kernel.elf
+"$OBJCOPY" -O elf32-i386 target/x86_64-unknown-none/release/kernel target/ferrule-kernel.elf
 
 echo "==> Booting Ferrule in QEMU (q35 + Intel VT-d IOMMU + NX/W^X/SMEP/SMAP + LAPIC + virtio-net)..."
 set +e

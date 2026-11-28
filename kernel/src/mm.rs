@@ -1,6 +1,8 @@
 use core::ptr;
-use kernel_model::validate_user_mapping;
+use kernel_model::{validate_user_mapping, FrameBitmapAllocator, MemoryQuota};
 use shared::PAGE_SIZE;
+
+use crate::iommu;
 
 pub const PTE_PRESENT: u64 = 1 << 0;
 pub const PTE_WRITABLE: u64 = 1 << 1;
@@ -9,16 +11,27 @@ pub const PTE_HUGE: u64 = 1 << 7;
 pub const PTE_NX: u64 = 1 << 63;
 
 const PHYS_ALLOC_START: u64 = 0x0080_0000; // 8 MiB
-const PHYS_ALLOC_END: u64 = 0x07F0_0000;   // 127 MiB
+const BITMAP_WORDS: usize = 476; // 476 * 64 = 30,464 frames (~119 MiB up to 127 MiB)
+const DEFAULT_PROC_QUOTA_FRAMES: usize = 256; // 1 MiB per Ring 3 process
 
-static mut NEXT_FREE_PHYS: u64 = PHYS_ALLOC_START;
+static mut FRAME_ALLOC: FrameBitmapAllocator<BITMAP_WORDS> =
+    FrameBitmapAllocator::new(PHYS_ALLOC_START);
+static mut QUOTAS: MemoryQuota<8> = MemoryQuota::new(DEFAULT_PROC_QUOTA_FRAMES);
+static mut KERNEL_BASELINE_FRAMES: usize = 0;
+static mut RECLAIMED_FRAMES: usize = 0;
+
+pub fn mark_kernel_baseline() {
+    unsafe {
+        KERNEL_BASELINE_FRAMES = (*(&raw const FRAME_ALLOC)).allocated_frames();
+    }
+}
 
 pub fn alloc_contiguous_frames(num_pages: usize) -> u64 {
     unsafe {
-        let size = (num_pages * PAGE_SIZE) as u64;
-        let base = NEXT_FREE_PHYS;
-        assert!(base + size <= PHYS_ALLOC_END, "out of physical memory");
-        NEXT_FREE_PHYS = base + size;
+        let alloc = &mut *(&raw mut FRAME_ALLOC);
+        let base = alloc
+            .alloc_contiguous(num_pages)
+            .expect("out of physical memory");
         ptr::write_bytes(base as *mut u8, 0, num_pages * PAGE_SIZE);
         base
     }
@@ -26,6 +39,31 @@ pub fn alloc_contiguous_frames(num_pages: usize) -> u64 {
 
 pub fn alloc_frame() -> u64 {
     alloc_contiguous_frames(1)
+}
+
+pub fn free_contiguous_frames(phys_base: u64, num_pages: usize) {
+    unsafe {
+        ptr::write_bytes(phys_base as *mut u8, 0, num_pages * PAGE_SIZE);
+        let alloc = &mut *(&raw mut FRAME_ALLOC);
+        alloc
+            .free_contiguous(phys_base, num_pages)
+            .expect("double-free or invalid frame address");
+        RECLAIMED_FRAMES += num_pages;
+    }
+}
+
+pub fn free_frame(phys: u64) {
+    free_contiguous_frames(phys, 1);
+}
+
+/// Returns `(active_user_frames, reclaimed_frames, free_frames)`.
+pub fn memory_stats() -> (usize, usize, usize) {
+    unsafe {
+        let alloc = &*(&raw const FRAME_ALLOC);
+        let baseline = KERNEL_BASELINE_FRAMES + iommu::vtd_extra_table_frames();
+        let active_user = alloc.allocated_frames().saturating_sub(baseline);
+        (active_user, RECLAIMED_FRAMES, alloc.free_frames())
+    }
 }
 
 /// Create a fresh, isolated 4-level page table (CR3) for a Ring 3 process.
@@ -55,6 +93,83 @@ pub fn create_user_address_space() -> u64 {
     }
 
     pml4
+}
+
+/// Tear down a Ring 3 address space upon process exit or fault termination:
+/// 1. Walks all user 4-level page tables, zeroes & frees every private user frame.
+/// 2. Frees all user page-table frames (PT, PD, PDPT, PML4).
+/// 3. Releases shared-memory references; when the last holder exits, unmaps VT-d DMA
+///    and zeroes & frees the contiguous shared physical frames.
+/// 4. Releases the process's memory quota.
+pub fn destroy_user_address_space(proc_idx: usize, pml4_phys: u64) {
+    unsafe {
+        let pml4 = pml4_phys as *const u64;
+        for pml4_i in 0..256usize {
+            let e1 = *pml4.add(pml4_i);
+            if (e1 & PTE_PRESENT) == 0 {
+                continue;
+            }
+            let pdpt_phys = e1 & 0x000F_FFFF_FFFF_F000;
+            let pdpt = pdpt_phys as *const u64;
+            for pdpt_i in 0..512usize {
+                let e2 = *pdpt.add(pdpt_i);
+                if (e2 & PTE_PRESENT) == 0 {
+                    continue;
+                }
+                let pd_phys = e2 & 0x000F_FFFF_FFFF_F000;
+                // Supervisor-only PDPT[3] (VT-d + LAPIC huge pages): just free the PD frame itself
+                if pml4_i == 0 && pdpt_i == 3 {
+                    free_frame(pd_phys);
+                    continue;
+                }
+                let pd = pd_phys as *const u64;
+                for pd_i in 0..512usize {
+                    let e3 = *pd.add(pd_i);
+                    if (e3 & PTE_PRESENT) == 0 || (e3 & PTE_HUGE) != 0 {
+                        continue;
+                    }
+                    let pt_phys = e3 & 0x000F_FFFF_FFFF_F000;
+                    let pt = pt_phys as *const u64;
+                    for pt_i in 0..512usize {
+                        let e4 = *pt.add(pt_i);
+                        if (e4 & PTE_PRESENT) == 0 || (e4 & PTE_USER) == 0 {
+                            continue;
+                        }
+                        let pa = e4 & 0x000F_FFFF_FFFF_F000;
+                        // Only free private RAM frames (skip MMIO and refcounted SharedRegions)
+                        if (*(&raw const FRAME_ALLOC)).contains(pa) && !is_shared_phys(pa) {
+                            free_frame(pa);
+                        }
+                    }
+                    free_frame(pt_phys);
+                }
+                free_frame(pd_phys);
+            }
+            free_frame(pdpt_phys);
+        }
+        free_frame(pml4_phys);
+
+        // Release refcounted shared regions held by this process
+        let mask = 1u8 << (proc_idx as u8);
+        let regions = &mut *(&raw mut SHARED_REGIONS);
+        for r in regions.iter_mut() {
+            if r.active && (r.holders_mask & mask) != 0 {
+                r.holders_mask &= !mask;
+                if r.holders_mask == 0 {
+                    if r.dma_mapped {
+                        iommu::unmap_nic_dma_range(r.phys_base, r.num_pages);
+                    }
+                    free_contiguous_frames(r.phys_base, r.num_pages);
+                    r.active = false;
+                }
+            }
+        }
+
+        // Reset process memory quota
+        let quotas = &mut *(&raw mut QUOTAS);
+        let used = quotas.used(proc_idx);
+        quotas.release(proc_idx, used);
+    }
 }
 
 pub fn lookup_user_page(pml4_phys: u64, vaddr: u64) -> Option<u64> {
@@ -157,6 +272,8 @@ struct SharedRegion {
     obj_id: u32,
     phys_base: u64,
     num_pages: usize,
+    holders_mask: u8,
+    dma_mapped: bool,
     active: bool,
 }
 
@@ -166,18 +283,39 @@ static mut SHARED_REGIONS: [SharedRegion; MAX_SHARED_REGIONS] = [SharedRegion {
     obj_id: 0,
     phys_base: 0,
     num_pages: 0,
+    holders_mask: 0,
+    dma_mapped: false,
     active: false,
 }; MAX_SHARED_REGIONS];
 
 static mut NEXT_OBJ_ID: u32 = 1;
 
-/// Allocate a new physical shared-memory object (internal obj_id is never guessed by Ring 3;
-/// access is exclusively through unforgeable CNode capabilities).
-pub fn create_shared_region(num_pages: usize) -> Result<(u32, u64), i64> {
+unsafe fn is_shared_phys(pa: u64) -> bool {
+    let regions = &*(&raw const SHARED_REGIONS);
+    for r in regions.iter() {
+        if r.active {
+            let end = r.phys_base + (r.num_pages * PAGE_SIZE) as u64;
+            if pa >= r.phys_base && pa < end {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Allocate a quota-checked, refcounted physical shared-memory object.
+pub fn create_shared_region(
+    owner_idx: usize,
+    num_pages: usize,
+    dma_mapped: bool,
+) -> Result<(u32, u64), i64> {
     if num_pages == 0 || num_pages > 1024 {
         return Err(-1);
     }
     unsafe {
+        (*(&raw mut QUOTAS))
+            .charge(owner_idx, num_pages)
+            .map_err(|_| -12i64)?;
         let regions = &mut *(&raw mut SHARED_REGIONS);
         for r in regions.iter_mut() {
             if !r.active {
@@ -188,32 +326,37 @@ pub fn create_shared_region(num_pages: usize) -> Result<(u32, u64), i64> {
                     obj_id,
                     phys_base,
                     num_pages,
+                    holders_mask: 1u8 << (owner_idx as u8),
+                    dma_mapped,
                     active: true,
                 };
                 return Ok((obj_id, phys_base));
             }
         }
+        (*(&raw mut QUOTAS)).release(owner_idx, num_pages);
     }
     Err(-3)
 }
 
 /// Map a capability-authorized shared region into `pml4_phys` with NX=1 (non-executable)
-/// and `writable` matching the caller's capability rights.
+/// and record `proc_idx` in `holders_mask` for refcounted teardown.
 pub fn map_shared_region(
+    proc_idx: usize,
     pml4_phys: u64,
     obj_id: u32,
     vaddr_base: u64,
     writable: bool,
 ) -> Result<(u64, usize), i64> {
     unsafe {
-        let regions = &*(&raw const SHARED_REGIONS);
-        for r in regions.iter() {
+        let regions = &mut *(&raw mut SHARED_REGIONS);
+        for r in regions.iter_mut() {
             if r.active && r.obj_id == obj_id {
                 for i in 0..r.num_pages {
                     let va = vaddr_base + (i * PAGE_SIZE) as u64;
                     let pa = r.phys_base + (i * PAGE_SIZE) as u64;
                     map_user_page(pml4_phys, va, pa, writable, false)?;
                 }
+                r.holders_mask |= 1u8 << (proc_idx as u8);
                 return Ok((r.phys_base, r.num_pages));
             }
         }

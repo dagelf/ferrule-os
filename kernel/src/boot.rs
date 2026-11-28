@@ -133,3 +133,7 @@ static mut boot_pd: PageTable = PageTable([0; 4096]);
 static mut boot_pd3: PageTable = PageTable([0; 4096]);
 #[no_mangle]
 static mut boot_stack: BootStack = BootStack([0; 32768]);
+
+pub fn boot_pml4_phys() -> u64 {
+    &raw const boot_pml4 as u64
+}

@@ -38,6 +38,8 @@ static mut NIC_INFO: Option<NicPciInfo> = None;
 static mut IOMMU_ENABLED: bool = false;
 static mut SL_PDPT_PHYS: u64 = 0; // 39-bit 3-level SL root for NIC domain (DID=1)
 static mut DMA_MAPPED_PAGES: usize = 0;
+static mut DMA_UNMAPPED_PAGES: usize = 0;
+static mut VTD_TABLE_FRAMES: usize = 0;
 
 #[inline]
 unsafe fn outl(port: u16, val: u32) {
@@ -244,12 +246,52 @@ unsafe fn map_sl_page(sl_pdpt_phys: u64, iova: u64, paddr: u64) {
     *pt.add(pt_idx) = (paddr & !0xFFF) | SL_RW;
 }
 
+/// Unmap a previously mapped DMA range from the NIC's VT-d domain and flush the IOTLB.
+pub fn unmap_nic_dma_range(phys_base: u64, num_pages: usize) {
+    unsafe {
+        if !IOMMU_ENABLED || SL_PDPT_PHYS == 0 {
+            return;
+        }
+        for i in 0..num_pages {
+            let pa = phys_base + (i * PAGE_SIZE) as u64;
+            unmap_sl_page(SL_PDPT_PHYS, pa);
+        }
+        DMA_UNMAPPED_PAGES += num_pages;
+        let ecap = read_volatile(VTD_ECAP as *const u64);
+        flush_iotlb(ecap);
+    }
+}
+
+unsafe fn unmap_sl_page(sl_pdpt_phys: u64, iova: u64) {
+    let pdpt_idx = ((iova >> 30) & 0x1FF) as usize;
+    let pd_idx = ((iova >> 21) & 0x1FF) as usize;
+    let pt_idx = ((iova >> 12) & 0x1FF) as usize;
+
+    let pdpt = sl_pdpt_phys as *const u64;
+    let e1 = *pdpt.add(pdpt_idx);
+    if (e1 & SL_RW) == 0 {
+        return;
+    }
+    let pd = (e1 & 0x000F_FFFF_FFFF_F000) as *const u64;
+    let e2 = *pd.add(pd_idx);
+    if (e2 & SL_RW) == 0 {
+        return;
+    }
+    let pt = (e2 & 0x000F_FFFF_FFFF_F000) as *mut u64;
+    *pt.add(pt_idx) = 0;
+}
+
+pub fn vtd_extra_table_frames() -> usize {
+    unsafe { core::ptr::read(&raw const VTD_TABLE_FRAMES) }
+}
+
 unsafe fn ensure_sl_table(entry: *mut u64) -> *mut u64 {
     let val = *entry;
     if (val & SL_RW) != 0 {
         (val & 0x000F_FFFF_FFFF_F000) as *mut u64
     } else {
         let frame = mm::alloc_frame();
+        VTD_TABLE_FRAMES += 1;
         *entry = frame | SL_RW;
         frame as *mut u64
     }
@@ -259,10 +301,12 @@ pub fn report_status() {
     unsafe {
         if IOMMU_ENABLED {
             let fsts = read_volatile(VTD_FSTS as *const u32);
-            let pages = core::ptr::read(&raw const DMA_MAPPED_PAGES);
+            let mapped = core::ptr::read(&raw const DMA_MAPPED_PAGES);
+            let unmapped = core::ptr::read(&raw const DMA_UNMAPPED_PAGES);
             kprintln!(
-                "[RING0] VT-d IOMMU summary: mapped_dma_pages={} FSTS={:#x} (0 DMA faults)",
-                pages,
+                "[RING0] VT-d IOMMU summary: mapped_dma_pages={} unmapped_dma_pages={} FSTS={:#x} (0 DMA faults)",
+                mapped,
+                unmapped,
                 fsts
             );
         }

@@ -242,7 +242,7 @@ extern "C" fn syscall_dispatch(frame: &mut TrapFrame) {
             let vaddr_hint = a1;
             let out_phys_ptr = a2;
 
-            let (obj_id, phys_base) = match mm::create_shared_region(num_pages) {
+            let (obj_id, phys_base) = match mm::create_shared_region(p.idx, num_pages, p.has_dma) {
                 Ok(v) => v,
                 Err(e) => {
                     frame.rax = e as u64;
@@ -250,7 +250,7 @@ extern "C" fn syscall_dispatch(frame: &mut TrapFrame) {
                 }
             };
 
-            if let Err(e) = mm::map_shared_region(p.cr3, obj_id, vaddr_hint, true) {
+            if let Err(e) = mm::map_shared_region(p.idx, p.cr3, obj_id, vaddr_hint, true) {
                 frame.rax = e as u64;
                 return;
             }
@@ -293,7 +293,7 @@ extern "C" fn syscall_dispatch(frame: &mut TrapFrame) {
                 }
             };
             let writable = (entry.rights & RIGHT_WRITE) != 0;
-            match mm::map_shared_region(p.cr3, entry.obj_id, vaddr_hint, writable) {
+            match mm::map_shared_region(p.idx, p.cr3, entry.obj_id, vaddr_hint, writable) {
                 Ok(_) => {
                     proc::load_cr3(p.cr3);
                     frame.rax = vaddr_hint;

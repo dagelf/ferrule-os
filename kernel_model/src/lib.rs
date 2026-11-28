@@ -91,6 +91,213 @@ pub enum DmaError {
     OutOfRamBounds,
 }
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum FrameError {
+    OutOfMemory,
+    InvalidAddress,
+    DoubleFree,
+    InvalidCount,
+    QuotaExceeded,
+}
+
+/// Verified, `#![forbid(unsafe_code)]` bitmap physical frame allocator.
+///
+/// Manages `WORDS * 64` 4 KiB physical frames starting at `base_phys` (`>= KERNEL_PHYS_END`).
+/// Guarantees:
+/// - No frame is ever double-allocated (disjoint ownership).
+/// - Double-free and out-of-bounds frees are detected and rejected atomically.
+/// - Ring 0 physical memory (`< KERNEL_PHYS_END`) is never handed out.
+pub struct FrameBitmapAllocator<const WORDS: usize> {
+    base_phys: u64,
+    bitmap: [u64; WORDS],
+    allocated: usize,
+}
+
+impl<const WORDS: usize> FrameBitmapAllocator<WORDS> {
+    pub const fn new(base_phys: u64) -> Self {
+        Self {
+            base_phys,
+            bitmap: [0u64; WORDS],
+            allocated: 0,
+        }
+    }
+
+    #[inline]
+    pub const fn total_frames(&self) -> usize {
+        WORDS * 64
+    }
+
+    #[inline]
+    pub const fn allocated_frames(&self) -> usize {
+        self.allocated
+    }
+
+    #[inline]
+    pub const fn free_frames(&self) -> usize {
+        self.total_frames() - self.allocated
+    }
+
+    #[inline]
+    fn is_set(&self, idx: usize) -> bool {
+        (self.bitmap[idx / 64] & (1u64 << (idx % 64))) != 0
+    }
+
+    #[inline]
+    fn set(&mut self, idx: usize) {
+        self.bitmap[idx / 64] |= 1u64 << (idx % 64);
+    }
+
+    #[inline]
+    fn clear(&mut self, idx: usize) {
+        self.bitmap[idx / 64] &= !(1u64 << (idx % 64));
+    }
+
+    pub fn alloc_contiguous(&mut self, count: usize) -> Result<u64, FrameError> {
+        let total = self.total_frames();
+        if count == 0 || count > total {
+            return Err(FrameError::InvalidCount);
+        }
+        if count > self.free_frames() {
+            return Err(FrameError::OutOfMemory);
+        }
+
+        let mut run_start = 0usize;
+        let mut run_len = 0usize;
+        let mut i = 0usize;
+        while i < total {
+            // Fast-skip completely full 64-frame words when starting a new run
+            if run_len == 0 && (i % 64) == 0 && self.bitmap[i / 64] == u64::MAX {
+                i += 64;
+                continue;
+            }
+            if !self.is_set(i) {
+                if run_len == 0 {
+                    run_start = i;
+                }
+                run_len += 1;
+                if run_len == count {
+                    let mut j = run_start;
+                    while j < run_start + count {
+                        self.set(j);
+                        j += 1;
+                    }
+                    self.allocated += count;
+                    return Ok(self.base_phys + (run_start as u64) * 4096);
+                }
+            } else {
+                run_len = 0;
+            }
+            i += 1;
+        }
+        Err(FrameError::OutOfMemory)
+    }
+
+    #[inline]
+    pub fn alloc_frame(&mut self) -> Result<u64, FrameError> {
+        self.alloc_contiguous(1)
+    }
+
+    pub fn free_contiguous(&mut self, phys: u64, count: usize) -> Result<(), FrameError> {
+        if count == 0 {
+            return Err(FrameError::InvalidCount);
+        }
+        if (phys & 0xFFF) != 0 || phys < self.base_phys {
+            return Err(FrameError::InvalidAddress);
+        }
+        let start = ((phys - self.base_phys) / 4096) as usize;
+        let end = start.checked_add(count).ok_or(FrameError::InvalidAddress)?;
+        if end > self.total_frames() {
+            return Err(FrameError::InvalidAddress);
+        }
+        // Validate every bit is allocated before mutating (atomic all-or-nothing)
+        let mut j = start;
+        while j < end {
+            if !self.is_set(j) {
+                return Err(FrameError::DoubleFree);
+            }
+            j += 1;
+        }
+        let mut k = start;
+        while k < end {
+            self.clear(k);
+            k += 1;
+        }
+        self.allocated -= count;
+        Ok(())
+    }
+
+    #[inline]
+    pub fn free_frame(&mut self, phys: u64) -> Result<(), FrameError> {
+        self.free_contiguous(phys, 1)
+    }
+
+    #[inline]
+    pub fn contains(&self, phys: u64) -> bool {
+        if (phys & 0xFFF) != 0 || phys < self.base_phys {
+            return false;
+        }
+        let idx = ((phys - self.base_phys) / 4096) as usize;
+        idx < self.total_frames()
+    }
+}
+
+/// Per-process physical frame quota tracker so no Ring 3 process can OOM Ring 0 or peers.
+pub struct MemoryQuota<const MAX_PROCS: usize> {
+    used: [usize; MAX_PROCS],
+    limit: [usize; MAX_PROCS],
+}
+
+impl<const MAX_PROCS: usize> MemoryQuota<MAX_PROCS> {
+    pub const fn new(default_limit: usize) -> Self {
+        Self {
+            used: [0; MAX_PROCS],
+            limit: [default_limit; MAX_PROCS],
+        }
+    }
+
+    pub fn set_limit(&mut self, proc_idx: usize, max_frames: usize) {
+        if proc_idx < MAX_PROCS {
+            self.limit[proc_idx] = max_frames;
+        }
+    }
+
+    pub fn charge(&mut self, proc_idx: usize, frames: usize) -> Result<(), FrameError> {
+        if proc_idx >= MAX_PROCS {
+            return Err(FrameError::QuotaExceeded);
+        }
+        let next = self.used[proc_idx]
+            .checked_add(frames)
+            .ok_or(FrameError::QuotaExceeded)?;
+        if next > self.limit[proc_idx] {
+            return Err(FrameError::QuotaExceeded);
+        }
+        self.used[proc_idx] = next;
+        Ok(())
+    }
+
+    pub fn release(&mut self, proc_idx: usize, frames: usize) {
+        if proc_idx < MAX_PROCS {
+            self.used[proc_idx] = self.used[proc_idx].saturating_sub(frames);
+        }
+    }
+
+    pub const fn used(&self, proc_idx: usize) -> usize {
+        if proc_idx < MAX_PROCS {
+            self.used[proc_idx]
+        } else {
+            0
+        }
+    }
+
+    pub const fn limit(&self, proc_idx: usize) -> usize {
+        if proc_idx < MAX_PROCS {
+            self.limit[proc_idx]
+        } else {
+            0
+        }
+    }
+}
+
 /// Verified IOMMU DMA mapping validator.
 ///
 /// Guarantees no PCI device DMA domain can ever map Ring 0 physical memory
@@ -405,6 +612,43 @@ mod tests {
     }
 
     #[test]
+    fn frame_allocator_reuse_and_double_free_detection() {
+        let mut alloc: FrameBitmapAllocator<4> = FrameBitmapAllocator::new(KERNEL_PHYS_END);
+        assert_eq!(alloc.total_frames(), 256);
+        assert_eq!(alloc.allocated_frames(), 0);
+
+        let a = alloc.alloc_contiguous(34).unwrap();
+        let b = alloc.alloc_contiguous(8).unwrap();
+        assert_eq!(a, KERNEL_PHYS_END);
+        assert_eq!(b, KERNEL_PHYS_END + 34 * 4096);
+        assert_eq!(alloc.allocated_frames(), 42);
+
+        // Free first block, verify double-free is rejected, then re-allocate from freed hole
+        alloc.free_contiguous(a, 34).unwrap();
+        assert_eq!(alloc.free_contiguous(a, 34), Err(FrameError::DoubleFree));
+        assert_eq!(alloc.free_frame(0x0010_0000), Err(FrameError::InvalidAddress));
+
+        let c = alloc.alloc_contiguous(16).unwrap();
+        assert_eq!(c, KERNEL_PHYS_END); // reused reclaimed frames!
+        alloc.free_contiguous(c, 16).unwrap();
+        alloc.free_contiguous(b, 8).unwrap();
+        assert_eq!(alloc.allocated_frames(), 0);
+        assert_eq!(alloc.free_frames(), 256);
+    }
+
+    #[test]
+    fn memory_quota_prevents_oom() {
+        let mut quota: MemoryQuota<4> = MemoryQuota::new(64);
+        quota.charge(1, 34).unwrap();
+        quota.charge(1, 30).unwrap();
+        assert_eq!(quota.charge(1, 1), Err(FrameError::QuotaExceeded));
+        assert_eq!(quota.used(1), 64);
+        quota.release(1, 34);
+        assert_eq!(quota.used(1), 30);
+        quota.charge(1, 34).unwrap();
+    }
+
+    #[test]
     fn fuzz_50000_capability_operations_invariants() {
         let mut cnodes: CNodeTable<8, 16> = CNodeTable::new();
         // Track maximum rights ever minted for each obj_id
@@ -487,6 +731,66 @@ mod kani_proofs {
         if let Ok(base) = validate_dma_mapping(pa, pages) {
             assert!(base >= KERNEL_PHYS_END);
             assert!((base & 0xFFF) == 0);
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(18)]
+    fn prove_frame_allocator_disjoint_and_reclaim() {
+        let mut alloc: FrameBitmapAllocator<1> = FrameBitmapAllocator::new(KERNEL_PHYS_END);
+        let n1: usize = kani::any();
+        let n2: usize = kani::any();
+        kani::assume(n1 >= 1 && n1 <= 8);
+        kani::assume(n2 >= 1 && n2 <= 8);
+
+        let a = alloc.alloc_contiguous(n1).unwrap();
+        let b = alloc.alloc_contiguous(n2).unwrap();
+
+        // Both allocations are >= KERNEL_PHYS_END, page-aligned, and strictly disjoint
+        assert!(a >= KERNEL_PHYS_END && (a & 0xFFF) == 0);
+        assert!(b >= KERNEL_PHYS_END && (b & 0xFFF) == 0);
+        let a_end = a + (n1 as u64) * 4096;
+        let b_end = b + (n2 as u64) * 4096;
+        assert!(a_end <= b || b_end <= a);
+        assert_eq!(alloc.allocated_frames(), n1 + n2);
+
+        // Freeing restores exact accounting and rejects double-free
+        assert!(alloc.free_contiguous(a, n1).is_ok());
+        assert_eq!(alloc.free_contiguous(a, n1), Err(FrameError::DoubleFree));
+        assert!(alloc.free_contiguous(b, n2).is_ok());
+        assert_eq!(alloc.allocated_frames(), 0);
+    }
+
+    #[kani::proof]
+    fn prove_quota_never_exceeds_limit() {
+        let limit: usize = kani::any();
+        kani::assume(limit <= 4096);
+        let mut q: MemoryQuota<2> = MemoryQuota::new(limit);
+        let c1: usize = kani::any();
+        let c2: usize = kani::any();
+        let r1: usize = kani::any();
+        let _ = q.charge(0, c1);
+        assert!(q.used(0) <= limit);
+        let _ = q.charge(0, c2);
+        assert!(q.used(0) <= limit);
+        q.release(0, r1);
+        assert!(q.used(0) <= limit);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn prove_cnode_grant_isolation() {
+        let mut cnodes: CNodeTable<2, 4> = CNodeTable::new();
+        let minted_rights: u32 = kani::any();
+        kani::assume((minted_rights & !RIGHTS_ALL_MASK) == 0);
+        let req_rights: u32 = kani::any();
+
+        let src_slot = cnodes.mint(0, ObjKind::Shmem, 1, minted_rights).unwrap();
+        if let Ok(dst_slot) = cnodes.grant(0, src_slot, 1, req_rights) {
+            let entry = cnodes.lookup(1, dst_slot, ObjKind::Shmem, 0).unwrap();
+            assert!((minted_rights & RIGHT_GRANT) != 0);
+            assert_eq!(entry.rights & !minted_rights, 0);
+            assert_eq!(entry.obj_id, 1);
         }
     }
 }
