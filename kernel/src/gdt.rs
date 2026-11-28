@@ -30,6 +30,7 @@ struct GdtPtr {
     base: u64,
 }
 
+#[link_section = ".data.kpti"]
 static mut TSS: Tss = Tss {
     _reserved0: 0,
     rsp0: 0,
@@ -50,6 +51,7 @@ static mut ACTIVE_IO_LEN: u16 = 0;
 #[repr(C, align(16))]
 struct Gdt([u64; 7]);
 
+#[link_section = ".data.kpti"]
 static mut GDT: Gdt = Gdt([
     0x0000_0000_0000_0000, // 0x00: Null
     0x00AF_9A00_0000_FFFF, // 0x08: Kernel Code 64-bit (DPL=0, L=1)
@@ -62,7 +64,12 @@ static mut GDT: Gdt = Gdt([
 
 #[repr(C, align(16))]
 struct TrapStack([u8; 16384]);
+#[link_section = ".data.kpti"]
 static mut TRAP_STACK: TrapStack = TrapStack([0; 16384]);
+
+pub fn trap_stack_top() -> u64 {
+    unsafe { (&raw const TRAP_STACK.0 as *const u8 as u64) + 16384 }
+}
 
 pub fn init() {
     unsafe {

@@ -697,6 +697,83 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn cpu_budget_enforces_slice_and_replenishes() {
+        let mut b: CpuBudget<4> = CpuBudget::new(2);
+        assert_eq!(b.remaining(0), 2);
+        assert!(!b.consume_tick(0)); // 1 remaining
+        assert_eq!(b.remaining(0), 1);
+        assert!(b.consume_tick(0)); // exhausted -> preempt & replenish
+        assert_eq!(b.remaining(0), 2);
+        assert_eq!(b.total_consumed(0), 2);
+    }
+}
+
+/// Bounded seL4 MCS-style per-process CPU scheduling budget (pure, O(1), no heap).
+pub struct CpuBudget<const MAX_PROCS: usize> {
+    slice_ticks: [u32; MAX_PROCS],
+    remaining: [u32; MAX_PROCS],
+    total_consumed: [u64; MAX_PROCS],
+}
+
+impl<const MAX_PROCS: usize> CpuBudget<MAX_PROCS> {
+    pub const fn new(default_slice: u32) -> Self {
+        let slice = if default_slice == 0 { 1 } else { default_slice };
+        Self {
+            slice_ticks: [slice; MAX_PROCS],
+            remaining: [slice; MAX_PROCS],
+            total_consumed: [0; MAX_PROCS],
+        }
+    }
+
+    pub fn set_slice(&mut self, proc_idx: usize, slice: u32) {
+        if proc_idx < MAX_PROCS {
+            let s = if slice == 0 { 1 } else { slice };
+            self.slice_ticks[proc_idx] = s;
+            if self.remaining[proc_idx] > s {
+                self.remaining[proc_idx] = s;
+            }
+        }
+    }
+
+    /// Charge one timer tick to `proc_idx`. Returns `true` when the time-slice
+    /// budget is exhausted (and automatically replenishes for the next turn).
+    pub fn consume_tick(&mut self, proc_idx: usize) -> bool {
+        if proc_idx >= MAX_PROCS {
+            return true;
+        }
+        self.total_consumed[proc_idx] = self.total_consumed[proc_idx].saturating_add(1);
+        if self.remaining[proc_idx] <= 1 {
+            self.remaining[proc_idx] = self.slice_ticks[proc_idx];
+            true
+        } else {
+            self.remaining[proc_idx] -= 1;
+            false
+        }
+    }
+
+    pub fn replenish(&mut self, proc_idx: usize) {
+        if proc_idx < MAX_PROCS {
+            self.remaining[proc_idx] = self.slice_ticks[proc_idx];
+        }
+    }
+
+    pub const fn remaining(&self, proc_idx: usize) -> u32 {
+        if proc_idx < MAX_PROCS {
+            self.remaining[proc_idx]
+        } else {
+            0
+        }
+    }
+
+    pub const fn total_consumed(&self, proc_idx: usize) -> u64 {
+        if proc_idx < MAX_PROCS {
+            self.total_consumed[proc_idx]
+        } else {
+            0
+        }
+    }
 }
 
 #[cfg(kani)]
@@ -792,5 +869,22 @@ mod kani_proofs {
             assert_eq!(entry.rights & !minted_rights, 0);
             assert_eq!(entry.obj_id, 1);
         }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn prove_cpu_budget_never_exceeds_slice() {
+        let slice: u32 = kani::any();
+        kani::assume(slice >= 1 && slice <= 16);
+        let mut b: CpuBudget<2> = CpuBudget::new(slice);
+        let ticks: u32 = kani::any();
+        kani::assume(ticks <= 4);
+        let mut i = 0u32;
+        while i < ticks {
+            let _ = b.consume_tick(0);
+            assert!(b.remaining(0) >= 1 && b.remaining(0) <= slice);
+            i += 1;
+        }
+        assert_eq!(b.total_consumed(0), ticks as u64);
     }
 }

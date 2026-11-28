@@ -66,33 +66,67 @@ pub fn memory_stats() -> (usize, usize, usize) {
     }
 }
 
-/// Create a fresh, isolated 4-level page table (CR3) for a Ring 3 process.
-/// Maps physical RAM 0..128 MiB and Supervisor MMIO (VT-d + LAPIC) as Supervisor-only (U/S = 0).
+extern "C" {
+    static _kpti_text_start: u8;
+    static _kpti_text_end: u8;
+    static _kpti_data_start: u8;
+    static _kpti_data_end: u8;
+}
+
+/// Map a 4 KiB Supervisor-only (U/S = 0) page into a user PML4 for KPTI trampolines.
+unsafe fn map_kpti_supervisor_page(pml4_phys: u64, addr: u64, writable: bool, executable: bool) {
+    let pml4_idx = ((addr >> 39) & 0x1FF) as usize;
+    let pdpt_idx = ((addr >> 30) & 0x1FF) as usize;
+    let pd_idx = ((addr >> 21) & 0x1FF) as usize;
+    let pt_idx = ((addr >> 12) & 0x1FF) as usize;
+
+    let pml4 = (pml4_phys & 0x000F_FFFF_FFFF_F000) as *mut u64;
+    let pdpt = ensure_table(pml4.add(pml4_idx));
+    let pd = ensure_table(pdpt.add(pdpt_idx));
+    let pt = ensure_table(pd.add(pd_idx));
+
+    let mut flags = PTE_PRESENT; // U/S = 0 (Supervisor-only!)
+    if writable {
+        flags |= PTE_WRITABLE;
+    }
+    if !executable {
+        flags |= PTE_NX;
+    }
+    *pt.add(pt_idx) = (addr & !0xFFF) | flags;
+}
+
+/// Create a KPTI-isolated 4-level page table (CR3) for a Ring 3 process.
+/// Maps ONLY the minimal KPTI trampoline code/data pages (Supervisor-only, U/S = 0).
+/// Kernel RAM, kernel stacks, and VT-d/LAPIC MMIO are completely unmapped from user CR3!
 pub fn create_user_address_space() -> u64 {
     let pml4 = alloc_frame();
-    let pdpt = alloc_frame();
-    let pd0 = alloc_frame();
-    let pd3 = alloc_frame();
 
     unsafe {
-        let pml4_e = pml4 as *mut u64;
-        let pdpt_e = pdpt as *mut u64;
-        let pd0_e = pd0 as *mut u64;
-        let pd3_e = pd3 as *mut u64;
+        let mut va = (&raw const _kpti_text_start as u64) & !0xFFF;
+        let text_end = &raw const _kpti_text_end as u64;
+        while va < text_end {
+            map_kpti_supervisor_page(pml4, va, false, true);
+            va += PAGE_SIZE as u64;
+        }
 
-        *pml4_e.add(0) = pdpt | PTE_PRESENT | PTE_WRITABLE | PTE_USER;
-        *pdpt_e.add(0) = pd0 | PTE_PRESENT | PTE_WRITABLE | PTE_USER;
-        // PDPT[3] is Supervisor-only (U/S = 0) for VT-d (0xFED9_0000) & LAPIC (0xFEE0_0000)
-        *pdpt_e.add(3) = pd3 | PTE_PRESENT | PTE_WRITABLE;
-        *pd3_e.add(502) = 0xFEC0_0000 | PTE_PRESENT | PTE_WRITABLE | PTE_HUGE | (1 << 3) | (1 << 4);
-        *pd3_e.add(503) = 0xFEE0_0000 | PTE_PRESENT | PTE_WRITABLE | PTE_HUGE | (1 << 3) | (1 << 4);
-
-        for i in 0..64u64 {
-            *pd0_e.add(i as usize) = (i * 0x20_0000) | PTE_PRESENT | PTE_WRITABLE | PTE_HUGE;
+        let mut va = (&raw const _kpti_data_start as u64) & !0xFFF;
+        let data_end = &raw const _kpti_data_end as u64;
+        while va < data_end {
+            map_kpti_supervisor_page(pml4, va, true, false);
+            va += PAGE_SIZE as u64;
         }
     }
 
     pml4
+}
+
+/// Return how many 4 KiB supervisor trampoline pages are mapped inside each user CR3 (KPTI).
+pub fn kpti_trampoline_pages() -> usize {
+    let text = ((&raw const _kpti_text_end as usize) - (&raw const _kpti_text_start as usize))
+        .div_ceil(PAGE_SIZE);
+    let data = ((&raw const _kpti_data_end as usize) - (&raw const _kpti_data_start as usize))
+        .div_ceil(PAGE_SIZE);
+    text + data
 }
 
 /// Tear down a Ring 3 address space upon process exit or fault termination:
@@ -102,6 +136,7 @@ pub fn create_user_address_space() -> u64 {
 ///    and zeroes & frees the contiguous shared physical frames.
 /// 4. Releases the process's memory quota.
 pub fn destroy_user_address_space(proc_idx: usize, pml4_phys: u64) {
+    let pml4_phys = pml4_phys & 0x000F_FFFF_FFFF_F000;
     unsafe {
         let pml4 = pml4_phys as *const u64;
         for pml4_i in 0..256usize {
@@ -117,11 +152,6 @@ pub fn destroy_user_address_space(proc_idx: usize, pml4_phys: u64) {
                     continue;
                 }
                 let pd_phys = e2 & 0x000F_FFFF_FFFF_F000;
-                // Supervisor-only PDPT[3] (VT-d + LAPIC huge pages): just free the PD frame itself
-                if pml4_i == 0 && pdpt_i == 3 {
-                    free_frame(pd_phys);
-                    continue;
-                }
                 let pd = pd_phys as *const u64;
                 for pd_i in 0..512usize {
                     let e3 = *pd.add(pd_i);
@@ -172,7 +202,10 @@ pub fn destroy_user_address_space(proc_idx: usize, pml4_phys: u64) {
     }
 }
 
-pub fn lookup_user_page(pml4_phys: u64, vaddr: u64) -> Option<u64> {
+/// Look up a user virtual address in `pml4_phys`, returning `(phys_page, pte_flags)`
+/// only if the leaf PTE has `PTE_PRESENT | PTE_USER`.
+pub fn lookup_user_pte(pml4_phys: u64, vaddr: u64) -> Option<(u64, u64)> {
+    let pml4_phys = pml4_phys & 0x000F_FFFF_FFFF_F000;
     let pml4_idx = ((vaddr >> 39) & 0x1FF) as usize;
     let pdpt_idx = ((vaddr >> 30) & 0x1FF) as usize;
     let pd_idx = ((vaddr >> 21) & 0x1FF) as usize;
@@ -196,11 +229,76 @@ pub fn lookup_user_page(pml4_phys: u64, vaddr: u64) -> Option<u64> {
         }
         let pt = (e3 & 0x000F_FFFF_FFFF_F000) as *const u64;
         let e4 = *pt.add(pt_idx);
-        if (e4 & PTE_PRESENT) == 0 {
+        if (e4 & (PTE_PRESENT | PTE_USER)) != (PTE_PRESENT | PTE_USER) {
             return None;
         }
-        Some(e4 & 0x000F_FFFF_FFFF_F000)
+        Some((e4 & 0x000F_FFFF_FFFF_F000, e4))
     }
+}
+
+pub fn lookup_user_page(pml4_phys: u64, vaddr: u64) -> Option<u64> {
+    lookup_user_pte(pml4_phys, vaddr).map(|(pa, _)| pa)
+}
+
+/// Safely copy bytes from a Ring 3 process's address space into Ring 0 via
+/// page-table translation (works under KPTI without ever touching user VAs).
+pub fn copy_from_user_phys(pml4_phys: u64, user_ptr: u64, dst: &mut [u8]) -> bool {
+    let mut off = 0usize;
+    while off < dst.len() {
+        let va = match user_ptr.checked_add(off as u64) {
+            Some(v) => v,
+            None => return false,
+        };
+        let (pa_page, _) = match lookup_user_pte(pml4_phys, va) {
+            Some(v) => v,
+            None => return false,
+        };
+        let page_off = (va & 0xFFF) as usize;
+        let chunk = (PAGE_SIZE - page_off).min(dst.len() - off);
+        unsafe {
+            ptr::copy_nonoverlapping(
+                (pa_page + page_off as u64) as *const u8,
+                dst.as_mut_ptr().add(off),
+                chunk,
+            );
+        }
+        off += chunk;
+    }
+    true
+}
+
+/// Safely write bytes into writable Ring 3 pages via page-table translation (KPTI-safe).
+pub fn copy_to_user_phys(pml4_phys: u64, user_ptr: u64, src: &[u8]) -> bool {
+    let mut off = 0usize;
+    while off < src.len() {
+        let va = match user_ptr.checked_add(off as u64) {
+            Some(v) => v,
+            None => return false,
+        };
+        let (pa_page, flags) = match lookup_user_pte(pml4_phys, va) {
+            Some(v) => v,
+            None => return false,
+        };
+        if (flags & PTE_WRITABLE) == 0 {
+            return false;
+        }
+        let page_off = (va & 0xFFF) as usize;
+        let chunk = (PAGE_SIZE - page_off).min(src.len() - off);
+        unsafe {
+            ptr::copy_nonoverlapping(
+                src.as_ptr().add(off),
+                (pa_page + page_off as u64) as *mut u8,
+                chunk,
+            );
+        }
+        off += chunk;
+    }
+    true
+}
+
+/// Safely write a `u64` into a writable Ring 3 page via page-table translation (KPTI-safe).
+pub fn write_user_u64_phys(pml4_phys: u64, user_ptr: u64, val: u64) -> bool {
+    copy_to_user_phys(pml4_phys, user_ptr, &val.to_le_bytes())
 }
 
 /// Map a 4 KiB physical page into a user process's CR3, enforcing `kernel_model`

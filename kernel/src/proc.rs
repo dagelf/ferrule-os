@@ -1,15 +1,14 @@
-use core::arch::asm;
-use kernel_model::{CNodeTable, ObjKind, RIGHT_CONSOLE, RIGHT_DMA, RIGHT_IO_PORT};
+use kernel_model::{CNodeTable, CpuBudget, ObjKind, RIGHT_CONSOLE, RIGHT_DMA, RIGHT_IO_PORT};
 use shared::PAGE_SIZE;
 
 use crate::apic;
-use crate::boot;
 use crate::elf;
 use crate::gdt::{self, USER_CS, USER_DS};
 use crate::iommu;
 use crate::kprintln;
 use crate::mm;
 use crate::serial::qemu_exit;
+use crate::syscall;
 
 pub const MAX_PROCS: usize = 8;
 pub const CNODE_SLOTS: usize = 16;
@@ -101,8 +100,21 @@ impl Process {
 
 static mut PROCS: [Process; MAX_PROCS] = [Process::empty(); MAX_PROCS];
 static mut CNODES: CNodeTable<MAX_PROCS, CNODE_SLOTS> = CNodeTable::new();
+static mut CPU_BUDGETS: CpuBudget<MAX_PROCS> = CpuBudget::new(1);
 static mut CURRENT_IDX: usize = 0;
 static mut PROC_COUNT: usize = 0;
+static mut BUDGET_PREEMPTS: u64 = 0;
+
+impl Process {
+    pub fn cr3_with_pcid(&self) -> u64 {
+        let base = self.cr3 & 0x000F_FFFF_FFFF_F000;
+        if syscall::pcid_enabled() {
+            base | (self.pid & 0xFFF)
+        } else {
+            base
+        }
+    }
+}
 
 pub fn cnodes() -> &'static mut CNodeTable<MAX_PROCS, CNODE_SLOTS> {
     unsafe { &mut *(&raw mut CNODES) }
@@ -170,10 +182,11 @@ pub fn spawn(name: &'static str, elf_bytes: &[u8], grant_io_dma: bool) -> u64 {
         };
 
         kprintln!(
-            "[RING0] spawned pid={} name={} cr3={:#x} iopl=0 iopb={:?}",
+            "[RING0] spawned pid={} name={} cr3={:#x} pcid={} iopl=0 iopb={:?}",
             pid,
             name,
             cr3,
+            if syscall::pcid_enabled() { pid } else { 0 },
             io_range
         );
         pid
@@ -184,10 +197,16 @@ pub fn current() -> &'static mut Process {
     unsafe { &mut PROCS[CURRENT_IDX] }
 }
 
-#[inline]
-pub fn load_cr3(cr3: u64) {
+/// Charge one LAPIC timer tick against the current process's verified `CpuBudget`.
+/// Preempts only when the process's time-slice budget is exhausted.
+pub fn on_timer_tick(frame: &mut TrapFrame) {
     unsafe {
-        asm!("mov cr3, {}", in(reg) cr3, options(nostack));
+        let cur = CURRENT_IDX;
+        let exhausted = (*(&raw mut CPU_BUDGETS)).consume_tick(cur);
+        if exhausted {
+            BUDGET_PREEMPTS += 1;
+            schedule(frame, false, 0);
+        }
     }
 }
 
@@ -198,7 +217,6 @@ pub fn kill_current_and_schedule(frame: &mut TrapFrame, code: u64) {
         PROCS[cur].state = ProcState::Killed;
         PROCS[cur].exit_code = code;
         cnodes().clear_proc(cur);
-        load_cr3(boot::boot_pml4_phys());
         mm::destroy_user_address_space(cur, old_cr3);
         schedule_next(frame);
     }
@@ -213,7 +231,6 @@ pub fn schedule(frame: &mut TrapFrame, exiting: bool, exit_code: u64) {
             PROCS[cur].state = ProcState::Exited;
             PROCS[cur].exit_code = exit_code;
             cnodes().clear_proc(cur);
-            load_cr3(boot::boot_pml4_phys());
             mm::destroy_user_address_space(cur, old_cr3);
             kprintln!(
                 "[RING0] pid={} ({}) exited with code {} (address space reclaimed)",
@@ -233,13 +250,18 @@ unsafe fn schedule_next(frame: &mut TrapFrame) {
         if PROCS[cand].state == ProcState::Runnable {
             CURRENT_IDX = cand;
             gdt::apply_iopb(PROCS[cand].io_range);
-            load_cr3(PROCS[cand].cr3);
+            syscall::set_user_cr3(PROCS[cand].cr3_with_pcid());
             *frame = PROCS[cand].frame;
             return;
         }
     }
 
-    kprintln!("[RING0] LAPIC preemption ticks observed: {}", apic::ticks());
+    let budget_preempts = BUDGET_PREEMPTS;
+    kprintln!(
+        "[RING0] LAPIC preemption ticks observed: {} (budget preempts: {})",
+        apic::ticks(),
+        budget_preempts
+    );
     iommu::report_status();
     let (active_user, reclaimed, free_frames) = mm::memory_stats();
     kprintln!(
@@ -261,7 +283,7 @@ pub fn start_first_process() -> ! {
     unsafe {
         CURRENT_IDX = 0;
         gdt::apply_iopb(PROCS[0].io_range);
-        load_cr3(PROCS[0].cr3);
+        syscall::set_user_cr3(PROCS[0].cr3_with_pcid());
         enter_first_user(&raw const PROCS[0].frame);
     }
 }

@@ -51,10 +51,14 @@ struct IdtPtr {
     base: u64,
 }
 
+#[link_section = ".data.kpti"]
 static mut IDT: [IdtEntry; 48] = [IdtEntry::empty(); 48];
 
+#[link_section = ".data.kpti"]
 #[no_mangle]
 static mut EXC_VEC_SCRATCH: u64 = 0;
+
+#[link_section = ".data.kpti"]
 #[no_mangle]
 static mut EXC_ERR_SCRATCH: u64 = 0;
 
@@ -68,6 +72,8 @@ extern "C" {
 
 global_asm!(
     r#"
+.section .text.kpti, "ax"
+
 .macro ISR_NOERR name, vec
 .global \name
 \name:
@@ -92,6 +98,8 @@ ISR_ERR   isr_pf, 14
 exception_common:
     cld
     push rax
+    mov rax, [rip + KPTI_KERNEL_CR3]
+    mov cr3, rax
     push rbx
     push rcx
     push rdx
@@ -112,12 +120,14 @@ exception_common:
     mov rdx, [rip + EXC_ERR_SCRATCH]
     mov rcx, cr2
     call exception_handler
-    jmp syscall_return
+    jmp kpti_return
 
 .global isr_timer
 isr_timer:
     cld
     push rax
+    mov rax, [rip + KPTI_KERNEL_CR3]
+    mov cr3, rax
     push rbx
     push rcx
     push rdx
@@ -135,7 +145,7 @@ isr_timer:
 
     mov rdi, rsp
     call timer_interrupt_handler
-    jmp syscall_return
+    jmp kpti_return
 "#
 );
 
@@ -143,9 +153,9 @@ isr_timer:
 extern "C" fn timer_interrupt_handler(frame: &mut TrapFrame) {
     apic::eoi();
     apic::on_tick();
-    // Preemptively schedule Ring 3 processes (closing cooperative CPU starvation)
+    // Charge bounded per-process CPU budget; preempt when slice is exhausted
     if (frame.cs & 3) == 3 {
-        proc::schedule(frame, false, 0);
+        proc::on_timer_tick(frame);
     }
 }
 
@@ -164,7 +174,7 @@ extern "C" fn exception_handler(frame: &mut TrapFrame, vec: u64, err: u64, cr2: 
                 frame.rip
             ),
             14 => kprintln!(
-                "[RING0 CONTAINED] killed pid={} ({}) on #PF err={:#x} RIP={:#x} CR2={:#x} (MMU isolation enforced)",
+                "[RING0 CONTAINED] killed pid={} ({}) on #PF err={:#x} RIP={:#x} CR2={:#x} (KPTI / MMU isolation enforced)",
                 p.pid,
                 p.name,
                 err,

@@ -5,7 +5,8 @@ use kernel_model::{
 use shared::syscall::*;
 
 use crate::apic;
-use crate::gdt::KERNEL_CS;
+use crate::boot;
+use crate::gdt::{self, KERNEL_CS};
 use crate::iommu;
 use crate::kprintln;
 use crate::mm;
@@ -17,18 +18,37 @@ const MSR_STAR: u32 = 0xC000_0081;
 const MSR_LSTAR: u32 = 0xC000_0082;
 const MSR_FMASK: u32 = 0xC000_0084;
 
-#[repr(C, align(16))]
-struct SyscallStack([u8; 32768]);
-
-static mut SYSCALL_STACK: SyscallStack = SyscallStack([0; 32768]);
-
+#[link_section = ".data.kpti"]
 #[no_mangle]
-static mut KERNEL_SYSCALL_STACK_TOP: u64 = 0;
+static mut KPTI_KERNEL_CR3: u64 = 0;
 
+#[link_section = ".data.kpti"]
 #[no_mangle]
-static mut USER_RSP_SCRATCH: u64 = 0;
+static mut KPTI_USER_CR3: u64 = 0;
 
-static mut SMAP_ACTIVE: bool = false;
+#[link_section = ".data.kpti"]
+#[no_mangle]
+static mut KPTI_TRAP_STACK_TOP: u64 = 0;
+
+#[link_section = ".data.kpti"]
+#[no_mangle]
+static mut KPTI_USER_RSP: u64 = 0;
+
+#[link_section = ".data.kpti"]
+#[no_mangle]
+static mut KPTI_SCRATCH_RAX: u64 = 0;
+
+static mut PCID_ACTIVE: bool = false;
+
+pub fn set_user_cr3(cr3_val: u64) {
+    unsafe {
+        KPTI_USER_CR3 = cr3_val;
+    }
+}
+
+pub fn pcid_enabled() -> bool {
+    unsafe { PCID_ACTIVE }
+}
 
 extern "C" {
     fn syscall_entry();
@@ -36,13 +56,19 @@ extern "C" {
 
 global_asm!(
     r#"
+.section .text.kpti, "ax"
+
 .global syscall_entry
 syscall_entry:
-    mov [rip + USER_RSP_SCRATCH], rsp
-    mov rsp, [rip + KERNEL_SYSCALL_STACK_TOP]
+    mov [rip + KPTI_USER_RSP], rsp
+    mov [rip + KPTI_SCRATCH_RAX], rax
+    mov rax, [rip + KPTI_KERNEL_CR3]
+    mov cr3, rax
+    mov rax, [rip + KPTI_SCRATCH_RAX]
+    mov rsp, [rip + KPTI_TRAP_STACK_TOP]
 
     push 0x1B
-    push qword ptr [rip + USER_RSP_SCRATCH]
+    push qword ptr [rip + KPTI_USER_RSP]
     push r11
     push 0x23
     push rcx
@@ -66,8 +92,8 @@ syscall_entry:
     mov rdi, rsp
     call syscall_dispatch
 
-.global syscall_return
-syscall_return:
+.global kpti_return
+kpti_return:
     pop r15
     pop r14
     pop r13
@@ -82,18 +108,23 @@ syscall_return:
     pop rdx
     pop rcx
     pop rbx
+    test qword ptr [rsp + 16], 3
+    jz 1f
+    mov rax, [rip + KPTI_USER_CR3]
+    mov cr3, rax
+1:
     pop rax
     iretq
 
 .global enter_first_user
 enter_first_user:
-    mov rsp, [rip + KERNEL_SYSCALL_STACK_TOP]
+    mov rsp, [rip + KPTI_TRAP_STACK_TOP]
     sub rsp, 160
     mov rsi, rdi
     mov rdi, rsp
     mov rcx, 20
     rep movsq
-    jmp syscall_return
+    jmp kpti_return
 "#
 );
 
@@ -122,84 +153,80 @@ fn rdtsc() -> u64 {
     ((hi as u64) << 32) | (lo as u64)
 }
 
-/// Enable hardware SMEP and SMAP in CR4 when supported by the CPU.
+/// Enable hardware SMEP, SMAP, and PCID (CR4.PCIDE) when supported by the CPU.
 pub fn init_cpu_hardening() {
-    let ebx: u32;
+    let ecx1: u32;
+    let ebx7: u32;
     unsafe {
         asm!(
             "push rbx",
+            "mov eax, 1",
+            "cpuid",
+            "mov {0:e}, ecx",
             "mov eax, 7",
             "xor ecx, ecx",
             "cpuid",
-            "mov {0:e}, ebx",
+            "mov {1:e}, ebx",
             "pop rbx",
-            out(reg) ebx,
+            out(reg) ecx1,
+            out(reg) ebx7,
             out("eax") _,
             out("ecx") _,
             out("edx") _,
         );
     }
-    let has_smep = (ebx & (1 << 7)) != 0;
-    let has_smap = (ebx & (1 << 20)) != 0;
+    let has_pcid = (ecx1 & (1 << 17)) != 0;
+    let has_smep = (ebx7 & (1 << 7)) != 0;
+    let has_smap = (ebx7 & (1 << 20)) != 0;
 
     let mut cr4: u64;
     unsafe {
         asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack));
+        if has_pcid {
+            cr4 |= 1 << 17; // CR4.PCIDE
+            PCID_ACTIVE = true;
+        }
         if has_smep {
             cr4 |= 1 << 20;
         }
         if has_smap {
             cr4 |= 1 << 21;
-            SMAP_ACTIVE = true;
         }
         asm!("mov cr4, {}", in(reg) cr4, options(nomem, nostack));
     }
 
     kprintln!(
-        "[RING0] hardware hardening: NX=on W^X=on SMEP={} SMAP={}",
+        "[RING0] hardware hardening: NX=on W^X=on SMEP={} SMAP={} PCID={} KPTI=on ({} trampoline pages)",
         if has_smep { "on" } else { "off" },
-        if has_smap { "on" } else { "off" }
+        if has_smap { "on" } else { "off" },
+        if has_pcid { "on" } else { "off" },
+        mm::kpti_trampoline_pages()
     );
 }
 
-/// SMAP-safe checked copy from Ring 3 user memory into a Ring 0 buffer.
+/// KPTI-safe checked copy from Ring 3 user memory via page-table translation.
 fn copy_from_user(dst: &mut [u8], user_ptr: u64) -> bool {
     let len = dst.len();
     if user_ptr < USER_VA_MIN || user_ptr.saturating_add(len as u64) > USER_VA_MAX {
         return false;
     }
-    unsafe {
-        if SMAP_ACTIVE {
-            asm!("stac", options(nomem, nostack));
-        }
-        core::ptr::copy_nonoverlapping(user_ptr as *const u8, dst.as_mut_ptr(), len);
-        if SMAP_ACTIVE {
-            asm!("clac", options(nomem, nostack));
-        }
-    }
-    true
+    let cr3 = proc::current().cr3;
+    mm::copy_from_user_phys(cr3, user_ptr, dst)
 }
 
-/// SMAP-safe checked write of a single `u64` to Ring 3 user memory.
+/// KPTI-safe checked write of a single `u64` to Ring 3 user memory via page-table translation.
 fn write_user_u64(user_ptr: u64, val: u64) -> bool {
     if user_ptr < USER_VA_MIN || user_ptr.saturating_add(8) > USER_VA_MAX {
         return false;
     }
-    unsafe {
-        if SMAP_ACTIVE {
-            asm!("stac", options(nomem, nostack));
-        }
-        *(user_ptr as *mut u64) = val;
-        if SMAP_ACTIVE {
-            asm!("clac", options(nomem, nostack));
-        }
-    }
-    true
+    let cr3 = proc::current().cr3;
+    mm::write_user_u64_phys(cr3, user_ptr, val)
 }
 
 pub fn init() {
     unsafe {
-        KERNEL_SYSCALL_STACK_TOP = (&raw const SYSCALL_STACK.0 as *const u8 as u64) + 32768;
+        KPTI_KERNEL_CR3 = boot::boot_pml4_phys();
+        KPTI_TRAP_STACK_TOP = gdt::trap_stack_top();
 
         let efer = rdmsr(MSR_EFER);
         wrmsr(MSR_EFER, efer | 1); // EFER.SCE
@@ -254,7 +281,6 @@ extern "C" fn syscall_dispatch(frame: &mut TrapFrame) {
                 frame.rax = e as u64;
                 return;
             }
-            proc::load_cr3(p.cr3);
 
             let mut rights = RIGHT_READ | RIGHT_WRITE | RIGHT_GRANT;
             if p.has_dma {
@@ -295,7 +321,6 @@ extern "C" fn syscall_dispatch(frame: &mut TrapFrame) {
             let writable = (entry.rights & RIGHT_WRITE) != 0;
             match mm::map_shared_region(p.idx, p.cr3, entry.obj_id, vaddr_hint, writable) {
                 Ok(_) => {
-                    proc::load_cr3(p.cr3);
                     frame.rax = vaddr_hint;
                 }
                 Err(e) => {
@@ -367,7 +392,6 @@ extern "C" fn syscall_dispatch(frame: &mut TrapFrame) {
                     return;
                 }
             }
-            proc::load_cr3(p.cr3);
             let layout_bytes = unsafe {
                 core::slice::from_raw_parts(
                     &info.layout as *const shared::VirtioMmioLayout as *const u8,
@@ -376,18 +400,10 @@ extern "C" fn syscall_dispatch(frame: &mut TrapFrame) {
             };
             if out_ptr < USER_VA_MIN
                 || out_ptr.saturating_add(layout_bytes.len() as u64) > USER_VA_MAX
+                || !mm::copy_to_user_phys(p.cr3, out_ptr, layout_bytes)
             {
                 frame.rax = (-14i64) as u64;
                 return;
-            }
-            unsafe {
-                asm!("stac", options(nomem, nostack));
-                core::ptr::copy_nonoverlapping(
-                    layout_bytes.as_ptr(),
-                    out_ptr as *mut u8,
-                    layout_bytes.len(),
-                );
-                asm!("clac", options(nomem, nostack));
             }
             frame.rax = base_va;
         }

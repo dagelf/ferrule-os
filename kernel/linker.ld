@@ -9,6 +9,15 @@ SECTIONS {
         KEEP(*(.multiboot))
     }
 
+    /* KPTI trampoline code: ONLY supervisor executable pages mapped in user CR3 */
+    . = ALIGN(4096);
+    _kpti_text_start = .;
+    .text.kpti ALIGN(4096) : {
+        KEEP(*(.text.kpti))
+    }
+    . = ALIGN(4096);
+    _kpti_text_end = .;
+
     .text ALIGN(4096) : {
         *(.text.boot)
         *(.text .text.*)
@@ -17,6 +26,15 @@ SECTIONS {
     .rodata ALIGN(4096) : {
         *(.rodata .rodata.*)
     }
+
+    /* KPTI trampoline data (GDT, IDT, TSS, trap stack, CR3 slots): ONLY supervisor RW pages in user CR3 */
+    . = ALIGN(4096);
+    _kpti_data_start = .;
+    .data.kpti ALIGN(4096) : {
+        KEEP(*(.data.kpti))
+    }
+    . = ALIGN(4096);
+    _kpti_data_end = .;
 
     .data ALIGN(4096) : {
         *(.data .data.*)

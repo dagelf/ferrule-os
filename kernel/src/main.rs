@@ -23,8 +23,8 @@ static FAULT_PROBE_ELF: &[u8] = include_bytes!("../../target/user/fault_probe.el
 pub extern "C" fn kmain() -> ! {
     serial::init();
     kprintln!("================================================================");
-    kprintln!("  Ferrule Microkernel v0.3 (x86-64, full Ring 0 security model)");
-    kprintln!("  CNode | W^X | SMEP/SMAP | IOPL=0 IOPB | LAPIC Preempt | VT-d");
+    kprintln!("  Ferrule Microkernel v0.4 (x86-64, KPTI + PCID + CpuBudget)");
+    kprintln!("  CNode | W^X | SMEP/SMAP | KPTI | PCID | IOPL=0 | VT-d IOMMU");
     kprintln!("================================================================");
 
     gdt::init();
