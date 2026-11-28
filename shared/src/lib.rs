@@ -1,5 +1,6 @@
 #![no_std]
 
+pub mod firewall;
 pub mod packet;
 pub mod spsc;
 pub mod syscall;

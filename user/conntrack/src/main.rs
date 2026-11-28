@@ -4,6 +4,10 @@
 use core::panic::PanicInfo;
 use core::sync::atomic::Ordering;
 
+use shared::firewall::{
+    AtomicFirewall, ConntrackShard, FirewallRule, RuleSet, STATE_ANY, STATE_CLOSING,
+    STATE_ESTABLISHED, STATE_NEW, STATE_SYN_RECV,
+};
 use shared::packet::{
     ConntrackDecision, FlowKey, FlowState, PacketPool, Verdict, READY_CT, READY_NIC,
     STAGE_CT_DONE, STAGE_NIC_DONE,
@@ -15,117 +19,13 @@ use shared::syscall::{
 use shared::{uprintln, CT_POOL_VADDR};
 
 const NUM_SHARDS: usize = 4;
-const SHARD_ENTRIES: usize = 32;
-const FLOW_TIMEOUT_TICKS: u64 = 10_000_000_000; // monotonic RDTSC expiration threshold
 
-#[derive(Copy, Clone)]
-struct FlowEntry {
-    occupied: bool,
-    flow_id: u32,
-    key: FlowKey,
-    state: FlowState,
-    packets: u32,
-    last_seen: u64,
-}
-
-impl FlowEntry {
-    const fn empty() -> Self {
-        Self {
-            occupied: false,
-            flow_id: 0,
-            key: FlowKey {
-                ip_a: 0,
-                ip_b: 0,
-                port_a: 0,
-                port_b: 0,
-                proto: 0,
-                _pad: [0; 3],
-            },
-            state: FlowState::New,
-            packets: 0,
-            last_seen: 0,
-        }
-    }
-}
-
-/// Single-writer per-shard flow table: zero spinlocks, zero cross-core contention.
-struct ConntrackShard {
-    next_local_id: u32,
-    entries: [FlowEntry; SHARD_ENTRIES],
-}
-
-impl ConntrackShard {
-    const fn new() -> Self {
-        Self {
-            next_local_id: 1,
-            entries: [FlowEntry::empty(); SHARD_ENTRIES],
-        }
-    }
-
-    fn lookup_or_insert(
-        &mut self,
-        shard_id: u8,
-        key: FlowKey,
-        proto: u8,
-        tcp_flags: u8,
-        now: u64,
-    ) -> (u32, FlowState, u32) {
-        // Local lazy expiration + lookup in one pass (no global GC lock)
-        let mut free_idx: Option<usize> = None;
-        for (i, e) in self.entries.iter_mut().enumerate() {
-            if e.occupied && now.saturating_sub(e.last_seen) > FLOW_TIMEOUT_TICKS {
-                e.state = FlowState::Expired;
-                e.occupied = false;
-            }
-            if e.occupied && e.key == key {
-                e.packets += 1;
-                e.last_seen = now;
-                e.state = advance_state(e.state, proto, tcp_flags);
-                return (e.flow_id, e.state, e.packets);
-            }
-            if !e.occupied && free_idx.is_none() {
-                free_idx = Some(i);
-            }
-        }
-
-        let idx = free_idx.unwrap_or(0);
-        let flow_id = ((shard_id as u32) << 16) | self.next_local_id;
-        self.next_local_id += 1;
-
-        let init_state = advance_state(FlowState::New, proto, tcp_flags);
-        self.entries[idx] = FlowEntry {
-            occupied: true,
-            flow_id,
-            key,
-            state: init_state,
-            packets: 1,
-            last_seen: now,
-        };
-        (flow_id, init_state, 1)
-    }
-}
-
-/// Strictly monotonic state transitions along the flow DAG.
-fn advance_state(cur: FlowState, proto: u8, tcp_flags: u8) -> FlowState {
-    if proto == 6 {
-        let syn = (tcp_flags & 0x02) != 0;
-        let ack = (tcp_flags & 0x10) != 0;
-        let fin_rst = (tcp_flags & 0x05) != 0;
-        match cur {
-            FlowState::New if syn && !ack => FlowState::SynRecv,
-            FlowState::SynRecv if syn && ack => FlowState::Established,
-            FlowState::New | FlowState::SynRecv if ack => FlowState::Established,
-            FlowState::Established if fin_rst => FlowState::Closing,
-            other => other,
-        }
-    } else {
-        // UDP: New on first packet, Established on reply/subsequent packet
-        match cur {
-            FlowState::New => FlowState::New,
-            other => other,
-        }
-    }
-}
+static mut SHARDS: [ConntrackShard; NUM_SHARDS] = [
+    ConntrackShard::new(),
+    ConntrackShard::new(),
+    ConntrackShard::new(),
+    ConntrackShard::new(),
+];
 
 fn state_name(s: FlowState) -> &'static str {
     match s {
@@ -137,18 +37,82 @@ fn state_name(s: FlowState) -> &'static str {
     }
 }
 
+fn build_initial_ruleset() -> RuleSet {
+    let mut rs = RuleSet::empty(1);
+    // 1. Explicit drop: Telnet (TCP port 23) in any state
+    rs.push(FirewallRule {
+        src_net: 0,
+        src_mask: 0,
+        dst_net: 0,
+        dst_mask: 0,
+        proto: 6,
+        state_mask: STATE_ANY,
+        dst_port_min: 23,
+        dst_port_max: 23,
+        action: Verdict::Drop,
+    });
+    // 2. Fast-path allow: ESTABLISHED or CLOSING tracked flows (both directions)
+    rs.push(FirewallRule {
+        src_net: 0,
+        src_mask: 0,
+        dst_net: 0,
+        dst_mask: 0,
+        proto: 0,
+        state_mask: STATE_ESTABLISHED | STATE_CLOSING,
+        dst_port_min: 0,
+        dst_port_max: 65535,
+        action: Verdict::Allow,
+    });
+    // 3. Allow new HTTP (TCP :80) & HTTPS (TCP :443)
+    rs.push(FirewallRule {
+        src_net: 0,
+        src_mask: 0,
+        dst_net: 0x0A00_0200, // 10.0.2.0/24
+        dst_mask: 0xFFFF_FF00,
+        proto: 6,
+        state_mask: STATE_NEW | STATE_SYN_RECV,
+        dst_port_min: 80,
+        dst_port_max: 80,
+        action: Verdict::Allow,
+    });
+    rs.push(FirewallRule {
+        src_net: 0,
+        src_mask: 0,
+        dst_net: 0x0A00_0200,
+        dst_mask: 0xFFFF_FF00,
+        proto: 6,
+        state_mask: STATE_NEW | STATE_SYN_RECV,
+        dst_port_min: 443,
+        dst_port_max: 443,
+        action: Verdict::Allow,
+    });
+    // 4. Allow new DNS (UDP :53)
+    rs.push(FirewallRule {
+        src_net: 0,
+        src_mask: 0,
+        dst_net: 0x0A00_0200,
+        dst_mask: 0xFFFF_FF00,
+        proto: 17,
+        state_mask: STATE_NEW,
+        dst_port_min: 53,
+        dst_port_max: 53,
+        action: Verdict::Allow,
+    });
+    // 5. Implicit default-deny for everything else
+    rs
+}
+
 #[no_mangle]
 #[link_section = ".text.entry"]
 pub extern "C" fn _start() -> ! {
     let cpl = current_cpl();
     let pid = sys_get_pid();
     uprintln!(
-        "[CT  R3] started pid={} CPL={} (zero initial shmem/IO/DMA caps)",
+        "[CT  R3] started pid={} CPL={} (O(1) open-addressed shards + AtomicFirewall)",
         pid,
         cpl
     );
 
-    // Wait for NIC driver to grant us an unforgeable Shmem capability slot, then map at 0x5000_0000
     let cap_slot = loop {
         match sys_cap_find_shmem() {
             Ok(slot) => break slot,
@@ -169,20 +133,14 @@ pub extern "C" fn _start() -> ! {
     );
     pool.ready_flags.fetch_or(READY_CT, Ordering::Release);
 
-    // 4 independent single-writer shards (zero locks!)
-    let mut shards: [ConntrackShard; NUM_SHARDS] = [
-        ConntrackShard::new(),
-        ConntrackShard::new(),
-        ConntrackShard::new(),
-        ConntrackShard::new(),
-    ];
+    let shards = unsafe { &mut *(&raw mut SHARDS) };
+    let firewall = AtomicFirewall::new(build_initial_ruleset());
 
     loop {
         if let Some(desc) = pool.rx_to_ct.try_pop() {
             let slot_idx = desc.slot_idx as usize;
             let eth_off = desc.eth_offset as usize;
             let eth_len = desc.eth_len as usize;
-            // Read packet directly in-place in dual-mapped memory — ZERO copies!
             let frame = &pool.slots[slot_idx].data[eth_off..eth_off + eth_len];
             pool.ct_processed.fetch_add(1, Ordering::Relaxed);
 
@@ -193,7 +151,6 @@ pub extern "C" fn _start() -> ! {
             let ethertype = u16::from_be_bytes([frame[12], frame[13]]);
 
             if ethertype == 0x0806 {
-                // Real ARP reply from QEMU SLIRP virtio-net!
                 uprintln!(
                     "[CT  R3] slot={} ARP frame ({}B, HW DMA={}) -> ALLOW (bypass L4) -> POSIX",
                     slot_idx,
@@ -207,7 +164,7 @@ pub extern "C" fn _start() -> ! {
                     eth_len: desc.eth_len,
                     flow_id: 0,
                     shard_id: 0,
-                    proto: 0, // ARP
+                    proto: 0,
                     state: FlowState::Established as u8,
                     verdict: Verdict::Allow as u8,
                     src_ip: 0,
@@ -243,28 +200,22 @@ pub extern "C" fn _start() -> ! {
             let payload_off = 34 + l4_hdr_len;
             let payload_len = eth_len.saturating_sub(payload_off);
 
-            // Canonical 5-tuple + symmetric hash -> single-writer shard (no locks!)
             let key = FlowKey::canonical(src_ip, dst_ip, src_port, dst_port, proto);
-            let shard_id = (key.symmetric_hash() as usize % NUM_SHARDS) as u8;
+            let hash = key.symmetric_hash();
+            let shard_id = (hash as usize & (NUM_SHARDS - 1)) as u8;
             let now = sys_get_ticks();
-            let (flow_id, mut state, pkts) =
-                shards[shard_id as usize].lookup_or_insert(shard_id, key, proto, tcp_flags, now);
+            let (flow_id, mut state, pkts) = shards[shard_id as usize]
+                .lookup_or_insert(shard_id, key, hash, proto, tcp_flags, now);
 
-            // For UDP bidirectional flows, promote second packet to ESTABLISHED
             if proto == 17 && pkts >= 2 {
                 state = FlowState::Established;
             }
 
-            // Policy check: drop Telnet (port 23)
-            let verdict = if dst_port == 23 || src_port == 23 {
-                Verdict::Drop
-            } else {
-                Verdict::Allow
-            };
+            let (verdict, fw_gen) = firewall.evaluate(src_ip, dst_ip, proto, dst_port, state);
 
             let proto_str = if proto == 6 { "TCP" } else { "UDP" };
             uprintln!(
-                "[CT  R3] slot={} {} {}:{} -> {}:{} | shard={} flow={:#x} pkts={} state={} -> {}",
+                "[CT  R3] slot={} {} {}:{} -> {}:{} | shard={} flow={:#x} pkts={} state={} fw_gen={} -> {}",
                 slot_idx,
                 proto_str,
                 src_ip & 0xFF,
@@ -275,6 +226,7 @@ pub extern "C" fn _start() -> ! {
                 flow_id,
                 pkts,
                 state_name(state),
+                fw_gen,
                 if verdict == Verdict::Allow { "ALLOW" } else { "DROP" }
             );
 
@@ -301,7 +253,6 @@ pub extern "C" fn _start() -> ! {
                 }
             } else {
                 pool.ct_dropped.fetch_add(1, Ordering::Relaxed);
-                // Short-circuit DAG edge: return dropped slot directly to NIC
                 while pool.ct_free_to_nic.try_push(desc.slot_idx).is_err() {
                     sys_yield();
                 }
@@ -314,6 +265,57 @@ pub extern "C" fn _start() -> ! {
             sys_yield();
         }
     }
+
+    // Demonstrate lock-free atomic RuleSet snapshot hot-swap (gen 1 -> gen 2)
+    let (v_before, gen_before) =
+        firewall.evaluate(0x0A00_020F, 0x0A00_0202, 6, 8080, FlowState::SynRecv);
+    let mut rs2 = build_initial_ruleset();
+    rs2.push(FirewallRule {
+        src_net: 0,
+        src_mask: 0,
+        dst_net: 0x0A00_0200,
+        dst_mask: 0xFFFF_FF00,
+        proto: 6,
+        state_mask: STATE_NEW | STATE_SYN_RECV,
+        dst_port_min: 8080,
+        dst_port_max: 8080,
+        action: Verdict::Allow,
+    });
+    let new_gen = firewall.publish(rs2);
+    let (v_after, gen_after) =
+        firewall.evaluate(0x0A00_020F, 0x0A00_0202, 6, 8080, FlowState::SynRecv);
+    uprintln!(
+        "[CT  R3] AtomicFirewall hot-swap gen {} -> {}: port 8080 {:?} -> {:?} (0 locks)",
+        gen_before,
+        new_gen,
+        v_before,
+        v_after
+    );
+    assert!(gen_after == 2 && v_before == Verdict::Drop && v_after == Verdict::Allow);
+
+    // Live Ring 3 O(1) conntrack + atomic firewall benchmark (50,000 packets)
+    const BENCH_PKTS: u64 = 50_000;
+    let t0 = sys_get_ticks();
+    let mut bench_allowed = 0u64;
+    for i in 0..BENCH_PKTS {
+        let sport = 10000 + (i as u16 & 0xFF);
+        let key = FlowKey::canonical(0x0A00_020F, 0x0A00_0202, sport, 443, 6);
+        let hash = key.symmetric_hash();
+        let sid = (hash as usize) & (NUM_SHARDS - 1);
+        let (_, st, _) = shards[sid].lookup_or_insert(sid as u8, key, hash, 6, 0x10, t0);
+        let (v, _) = firewall.evaluate(0x0A00_020F, 0x0A00_0202, 6, 443, st);
+        if v == Verdict::Allow {
+            bench_allowed += 1;
+        }
+    }
+    let dt = sys_get_ticks().saturating_sub(t0);
+    uprintln!(
+        "[CT  R3] live benchmark: {} pkts in {} cycles (~{} cycles/pkt, allowed={}, 0 locks, 0 copies)",
+        BENCH_PKTS,
+        dt,
+        dt / BENCH_PKTS,
+        bench_allowed
+    );
 
     uprintln!(
         "[CT  R3] done: processed={} allowed={} dropped={} (0 spinlocks, 0 copies)",
