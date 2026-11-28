@@ -1,0 +1,20 @@
+[workspace]
+resolver = "2"
+members = [
+    "shared",
+    "kernel_model",
+    "kernel",
+    "user/nic_driver",
+    "user/conntrack",
+    "user/posix_sandbox",
+    "user/fault_probe",
+]
+
+[profile.dev]
+panic = "abort"
+opt-level = 1
+
+[profile.release]
+panic = "abort"
+opt-level = 2
+lto = false

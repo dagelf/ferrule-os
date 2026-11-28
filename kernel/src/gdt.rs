@@ -1,0 +1,140 @@
+use core::arch::asm;
+use core::mem::{offset_of, size_of};
+
+pub const KERNEL_CS: u16 = 0x08;
+pub const KERNEL_DS: u16 = 0x10;
+pub const USER_DS: u16 = 0x1B; // 0x18 | RPL 3
+pub const USER_CS: u16 = 0x23; // 0x20 | RPL 3
+const TSS_SEL: u16 = 0x28;
+
+/// 64-bit TSS with an 8 KiB hardware I/O Permission Bitmap (IOPB).
+/// Every Ring 3 process runs at IOPL=0; only ports with bit=0 in `iopb` are permitted.
+#[repr(C, packed)]
+struct Tss {
+    _reserved0: u32,
+    rsp0: u64,
+    rsp1: u64,
+    rsp2: u64,
+    _reserved1: u64,
+    ist: [u64; 7],
+    _reserved2: u64,
+    _reserved3: u16,
+    iomap_base: u16,
+    iopb: [u8; 8192],
+    iopb_sentinel: u8,
+}
+
+#[repr(C, packed)]
+struct GdtPtr {
+    limit: u16,
+    base: u64,
+}
+
+static mut TSS: Tss = Tss {
+    _reserved0: 0,
+    rsp0: 0,
+    rsp1: 0,
+    rsp2: 0,
+    _reserved1: 0,
+    ist: [0; 7],
+    _reserved2: 0,
+    _reserved3: 0,
+    iomap_base: 104,
+    iopb: [0xFF; 8192], // default: all 65,536 I/O ports DENIED
+    iopb_sentinel: 0xFF,
+};
+
+static mut ACTIVE_IO_BASE: u16 = 0;
+static mut ACTIVE_IO_LEN: u16 = 0;
+
+#[repr(C, align(16))]
+struct Gdt([u64; 7]);
+
+static mut GDT: Gdt = Gdt([
+    0x0000_0000_0000_0000, // 0x00: Null
+    0x00AF_9A00_0000_FFFF, // 0x08: Kernel Code 64-bit (DPL=0, L=1)
+    0x00CF_9200_0000_FFFF, // 0x10: Kernel Data (DPL=0)
+    0x00CF_F200_0000_FFFF, // 0x18: User Data (DPL=3) -> sel 0x1B
+    0x00AF_FA00_0000_FFFF, // 0x20: User Code 64-bit (DPL=3, L=1) -> sel 0x23
+    0x0000_0000_0000_0000, // 0x28: TSS low
+    0x0000_0000_0000_0000, // 0x30: TSS high
+]);
+
+#[repr(C, align(16))]
+struct TrapStack([u8; 16384]);
+static mut TRAP_STACK: TrapStack = TrapStack([0; 16384]);
+
+pub fn init() {
+    unsafe {
+        let trap_top = (&raw const TRAP_STACK.0 as *const u8 as u64) + 16384;
+        TSS.rsp0 = trap_top;
+        TSS.iomap_base = offset_of!(Tss, iopb) as u16;
+
+        let tss_addr = &raw const TSS as u64;
+        let tss_limit = (size_of::<Tss>() - 1) as u64;
+
+        let low = (tss_limit & 0xFFFF)
+            | ((tss_addr & 0xFFFF) << 16)
+            | (((tss_addr >> 16) & 0xFF) << 32)
+            | (0x89u64 << 40) // Present, DPL=0, 64-bit available TSS
+            | (((tss_limit >> 16) & 0xF) << 48)
+            | (((tss_addr >> 24) & 0xFF) << 56);
+        let high = tss_addr >> 32;
+
+        GDT.0[5] = low;
+        GDT.0[6] = high;
+
+        let ptr = GdtPtr {
+            limit: (size_of::<Gdt>() - 1) as u16,
+            base: &raw const GDT as u64,
+        };
+
+        asm!(
+            "lgdt [{ptr}]",
+            "push {kcs}",
+            "lea rax, [rip + 2f]",
+            "push rax",
+            "retfq",
+            "2:",
+            "mov ax, {kds}",
+            "mov ds, ax",
+            "mov es, ax",
+            "mov ss, ax",
+            "mov fs, ax",
+            "mov gs, ax",
+            "ltr {tss:x}",
+            ptr = in(reg) &ptr,
+            kcs = const KERNEL_CS as u64,
+            kds = const KERNEL_DS,
+            tss = in(reg) TSS_SEL,
+            out("rax") _,
+        );
+    }
+}
+
+/// Update the hardware TSS I/O Permission Bitmap on context switch in O(1).
+/// Only clears bits for `[base, base + len)` when switching to a driver holding
+/// a scoped I/O port capability; all other Ring 3 processes have every port masked.
+pub fn apply_iopb(range: Option<(u16, u16)>) {
+    unsafe {
+        let iopb = &raw mut TSS.iopb as *mut u8;
+        if ACTIVE_IO_LEN > 0 {
+            for p in ACTIVE_IO_BASE..ACTIVE_IO_BASE.saturating_add(ACTIVE_IO_LEN) {
+                let byte_idx = (p >> 3) as usize;
+                let bit = 1u8 << (p & 7);
+                *iopb.add(byte_idx) |= bit;
+            }
+            ACTIVE_IO_BASE = 0;
+            ACTIVE_IO_LEN = 0;
+        }
+        if let Some((base, len)) = range {
+            for p in base..base.saturating_add(len) {
+                let byte_idx = (p >> 3) as usize;
+                let bit = 1u8 << (p & 7);
+                *iopb.add(byte_idx) &= !bit;
+            }
+            ACTIVE_IO_BASE = base;
+            ACTIVE_IO_LEN = len;
+        }
+    }
+}
