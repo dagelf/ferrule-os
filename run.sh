@@ -53,10 +53,11 @@ RUSTFLAGS="$KERNEL_RUSTFLAGS" cargo build --release -p kernel
 
 "$OBJCOPY" -O elf32-i386 target/x86_64-unknown-none/release/kernel target/ferrule-kernel.elf
 
-echo "==> Booting Ferrule in QEMU (q35 + Intel VT-d IOMMU + NX/W^X/SMEP/SMAP + LAPIC + virtio-net)..."
+echo "==> Booting Ferrule in QEMU (SMP 2-core q35 + Intel VT-d IOMMU + KPTI + virtio-net)..."
 set +e
 qemu-system-x86_64 \
     -machine q35,kernel-irqchip=split \
+    -smp 2 \
     -cpu max \
     -device intel-iommu,aw-bits=39 \
     -kernel target/ferrule-kernel.elf \

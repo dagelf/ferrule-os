@@ -3,6 +3,7 @@ use kernel_model::{validate_user_mapping, FrameBitmapAllocator, MemoryQuota};
 use shared::PAGE_SIZE;
 
 use crate::iommu;
+use crate::smp::SpinLock;
 
 pub const PTE_PRESENT: u64 = 1 << 0;
 pub const PTE_WRITABLE: u64 = 1 << 1;
@@ -14,6 +15,8 @@ const PHYS_ALLOC_START: u64 = 0x0080_0000; // 8 MiB
 const BITMAP_WORDS: usize = 476; // 476 * 64 = 30,464 frames (~119 MiB up to 127 MiB)
 const DEFAULT_PROC_QUOTA_FRAMES: usize = 256; // 1 MiB per Ring 3 process
 
+static MM_LOCK: SpinLock = SpinLock::new();
+
 static mut FRAME_ALLOC: FrameBitmapAllocator<BITMAP_WORDS> =
     FrameBitmapAllocator::new(PHYS_ALLOC_START);
 static mut QUOTAS: MemoryQuota<8> = MemoryQuota::new(DEFAULT_PROC_QUOTA_FRAMES);
@@ -21,43 +24,53 @@ static mut KERNEL_BASELINE_FRAMES: usize = 0;
 static mut RECLAIMED_FRAMES: usize = 0;
 
 pub fn mark_kernel_baseline() {
+    let _g = MM_LOCK.lock();
     unsafe {
         KERNEL_BASELINE_FRAMES = (*(&raw const FRAME_ALLOC)).allocated_frames();
     }
 }
 
+unsafe fn alloc_contiguous_unlocked(num_pages: usize) -> u64 {
+    let alloc = &mut *(&raw mut FRAME_ALLOC);
+    let base = alloc
+        .alloc_contiguous(num_pages)
+        .expect("out of physical memory");
+    ptr::write_bytes(base as *mut u8, 0, num_pages * PAGE_SIZE);
+    base
+}
+
+unsafe fn free_contiguous_unlocked(phys_base: u64, num_pages: usize) {
+    ptr::write_bytes(phys_base as *mut u8, 0, num_pages * PAGE_SIZE);
+    let alloc = &mut *(&raw mut FRAME_ALLOC);
+    alloc
+        .free_contiguous(phys_base, num_pages)
+        .expect("double-free or invalid frame address");
+    RECLAIMED_FRAMES += num_pages;
+}
+
 pub fn alloc_contiguous_frames(num_pages: usize) -> u64 {
-    unsafe {
-        let alloc = &mut *(&raw mut FRAME_ALLOC);
-        let base = alloc
-            .alloc_contiguous(num_pages)
-            .expect("out of physical memory");
-        ptr::write_bytes(base as *mut u8, 0, num_pages * PAGE_SIZE);
-        base
-    }
+    let _g = MM_LOCK.lock();
+    unsafe { alloc_contiguous_unlocked(num_pages) }
 }
 
 pub fn alloc_frame() -> u64 {
     alloc_contiguous_frames(1)
 }
 
+#[allow(dead_code)]
 pub fn free_contiguous_frames(phys_base: u64, num_pages: usize) {
-    unsafe {
-        ptr::write_bytes(phys_base as *mut u8, 0, num_pages * PAGE_SIZE);
-        let alloc = &mut *(&raw mut FRAME_ALLOC);
-        alloc
-            .free_contiguous(phys_base, num_pages)
-            .expect("double-free or invalid frame address");
-        RECLAIMED_FRAMES += num_pages;
-    }
+    let _g = MM_LOCK.lock();
+    unsafe { free_contiguous_unlocked(phys_base, num_pages) }
 }
 
+#[allow(dead_code)]
 pub fn free_frame(phys: u64) {
     free_contiguous_frames(phys, 1);
 }
 
 /// Returns `(active_user_frames, reclaimed_frames, free_frames)`.
 pub fn memory_stats() -> (usize, usize, usize) {
+    let _g = MM_LOCK.lock();
     unsafe {
         let alloc = &*(&raw const FRAME_ALLOC);
         let baseline = KERNEL_BASELINE_FRAMES + iommu::vtd_extra_table_frames();
@@ -136,6 +149,7 @@ pub fn kpti_trampoline_pages() -> usize {
 ///    and zeroes & frees the contiguous shared physical frames.
 /// 4. Releases the process's memory quota.
 pub fn destroy_user_address_space(proc_idx: usize, pml4_phys: u64) {
+    let _g = MM_LOCK.lock();
     let pml4_phys = pml4_phys & 0x000F_FFFF_FFFF_F000;
     unsafe {
         let pml4 = pml4_phys as *const u64;
@@ -168,16 +182,16 @@ pub fn destroy_user_address_space(proc_idx: usize, pml4_phys: u64) {
                         let pa = e4 & 0x000F_FFFF_FFFF_F000;
                         // Only free private RAM frames (skip MMIO and refcounted SharedRegions)
                         if (*(&raw const FRAME_ALLOC)).contains(pa) && !is_shared_phys(pa) {
-                            free_frame(pa);
+                            free_contiguous_unlocked(pa, 1);
                         }
                     }
-                    free_frame(pt_phys);
+                    free_contiguous_unlocked(pt_phys, 1);
                 }
-                free_frame(pd_phys);
+                free_contiguous_unlocked(pd_phys, 1);
             }
-            free_frame(pdpt_phys);
+            free_contiguous_unlocked(pdpt_phys, 1);
         }
-        free_frame(pml4_phys);
+        free_contiguous_unlocked(pml4_phys, 1);
 
         // Release refcounted shared regions held by this process
         let mask = 1u8 << (proc_idx as u8);
@@ -189,7 +203,7 @@ pub fn destroy_user_address_space(proc_idx: usize, pml4_phys: u64) {
                     if r.dma_mapped {
                         iommu::unmap_nic_dma_range(r.phys_base, r.num_pages);
                     }
-                    free_contiguous_frames(r.phys_base, r.num_pages);
+                    free_contiguous_unlocked(r.phys_base, r.num_pages);
                     r.active = false;
                 }
             }
@@ -410,6 +424,7 @@ pub fn create_shared_region(
     if num_pages == 0 || num_pages > 1024 {
         return Err(-1);
     }
+    let _g = MM_LOCK.lock();
     unsafe {
         (*(&raw mut QUOTAS))
             .charge(owner_idx, num_pages)
@@ -419,7 +434,7 @@ pub fn create_shared_region(
             if !r.active {
                 let obj_id = NEXT_OBJ_ID;
                 NEXT_OBJ_ID += 1;
-                let phys_base = alloc_contiguous_frames(num_pages);
+                let phys_base = alloc_contiguous_unlocked(num_pages);
                 *r = SharedRegion {
                     obj_id,
                     phys_base,
@@ -445,19 +460,28 @@ pub fn map_shared_region(
     vaddr_base: u64,
     writable: bool,
 ) -> Result<(u64, usize), i64> {
-    unsafe {
-        let regions = &mut *(&raw mut SHARED_REGIONS);
-        for r in regions.iter_mut() {
-            if r.active && r.obj_id == obj_id {
-                for i in 0..r.num_pages {
-                    let va = vaddr_base + (i * PAGE_SIZE) as u64;
-                    let pa = r.phys_base + (i * PAGE_SIZE) as u64;
-                    map_user_page(pml4_phys, va, pa, writable, false)?;
+    let (phys_base, num_pages) = {
+        let _g = MM_LOCK.lock();
+        unsafe {
+            let regions = &mut *(&raw mut SHARED_REGIONS);
+            let mut found = None;
+            for r in regions.iter_mut() {
+                if r.active && r.obj_id == obj_id {
+                    r.holders_mask |= 1u8 << (proc_idx as u8);
+                    found = Some((r.phys_base, r.num_pages));
+                    break;
                 }
-                r.holders_mask |= 1u8 << (proc_idx as u8);
-                return Ok((r.phys_base, r.num_pages));
+            }
+            match found {
+                Some(v) => v,
+                None => return Err(-5),
             }
         }
+    };
+    for i in 0..num_pages {
+        let va = vaddr_base + (i * PAGE_SIZE) as u64;
+        let pa = phys_base + (i * PAGE_SIZE) as u64;
+        map_user_page(pml4_phys, va, pa, writable, false)?;
     }
-    Err(-5)
+    Ok((phys_base, num_pages))
 }

@@ -1,3 +1,5 @@
+use core::arch::asm;
+use core::sync::atomic::{AtomicU64, Ordering};
 use kernel_model::{CNodeTable, CpuBudget, ObjKind, RIGHT_CONSOLE, RIGHT_DMA, RIGHT_IO_PORT};
 use shared::PAGE_SIZE;
 
@@ -8,6 +10,7 @@ use crate::iommu;
 use crate::kprintln;
 use crate::mm;
 use crate::serial::qemu_exit;
+use crate::smp::{self, SpinLock, MAX_CPUS};
 use crate::syscall;
 
 pub const MAX_PROCS: usize = 8;
@@ -52,6 +55,7 @@ pub enum ProcState {
 pub struct Process {
     pub pid: u64,
     pub idx: usize,
+    pub cpu_affinity: usize,
     pub name: &'static str,
     pub state: ProcState,
     pub cr3: u64,
@@ -66,6 +70,7 @@ impl Process {
         Self {
             pid: 0,
             idx: 0,
+            cpu_affinity: 0,
             name: "",
             state: ProcState::Empty,
             cr3: 0,
@@ -96,16 +101,7 @@ impl Process {
             },
         }
     }
-}
 
-static mut PROCS: [Process; MAX_PROCS] = [Process::empty(); MAX_PROCS];
-static mut CNODES: CNodeTable<MAX_PROCS, CNODE_SLOTS> = CNodeTable::new();
-static mut CPU_BUDGETS: CpuBudget<MAX_PROCS> = CpuBudget::new(1);
-static mut CURRENT_IDX: usize = 0;
-static mut PROC_COUNT: usize = 0;
-static mut BUDGET_PREEMPTS: u64 = 0;
-
-impl Process {
     pub fn cr3_with_pcid(&self) -> u64 {
         let base = self.cr3 & 0x000F_FFFF_FFFF_F000;
         if syscall::pcid_enabled() {
@@ -116,8 +112,17 @@ impl Process {
     }
 }
 
-pub fn cnodes() -> &'static mut CNodeTable<MAX_PROCS, CNODE_SLOTS> {
-    unsafe { &mut *(&raw mut CNODES) }
+static CNODE_LOCK: SpinLock = SpinLock::new();
+static mut PROCS: [Process; MAX_PROCS] = [Process::empty(); MAX_PROCS];
+static mut CNODES: CNodeTable<MAX_PROCS, CNODE_SLOTS> = CNodeTable::new();
+static mut CPU_BUDGETS: CpuBudget<MAX_PROCS> = CpuBudget::new(1);
+static mut CURRENT_IDX: [usize; MAX_CPUS] = [0; MAX_CPUS];
+static mut PROC_COUNT: usize = 0;
+static BUDGET_PREEMPTS: AtomicU64 = AtomicU64::new(0);
+
+pub fn with_cnodes<R, F: FnOnce(&mut CNodeTable<MAX_PROCS, CNODE_SLOTS>) -> R>(f: F) -> R {
+    let _g = CNODE_LOCK.lock();
+    unsafe { f(&mut *(&raw mut CNODES)) }
 }
 
 pub fn pid_to_idx(pid: u64) -> Option<usize> {
@@ -134,7 +139,7 @@ pub fn pid_to_idx(pid: u64) -> Option<usize> {
     }
 }
 
-pub fn spawn(name: &'static str, elf_bytes: &[u8], grant_io_dma: bool) -> u64 {
+pub fn spawn(name: &'static str, elf_bytes: &[u8], grant_io_dma: bool, cpu_affinity: usize) -> u64 {
     unsafe {
         let idx = PROC_COUNT;
         assert!(idx < MAX_PROCS, "process table full");
@@ -143,28 +148,25 @@ pub fn spawn(name: &'static str, elf_bytes: &[u8], grant_io_dma: bool) -> u64 {
         let cr3 = mm::create_user_address_space();
         let entry = elf::load_elf(cr3, elf_bytes);
 
-        // Map private 64 KiB Ring 3 stack (RW, NX=1 via kernel_model W^X)
         for i in 0..USER_STACK_PAGES {
             let frame = mm::alloc_frame();
             let va = USER_STACK_TOP - ((i + 1) * PAGE_SIZE) as u64;
             mm::map_user_page(cr3, va, frame, true, false).expect("stack map");
         }
 
-        // Mint initial capabilities into this process's verified CNode
-        let _ = cnodes().mint(idx, ObjKind::Console, 0, RIGHT_CONSOLE);
-        if grant_io_dma {
-            let _ = cnodes().mint(idx, ObjKind::IoPort, 0, RIGHT_IO_PORT | RIGHT_DMA);
-        }
-        // Zero x86 I/O ports granted to ANY Ring 3 process (VirtIO 1.0 uses pure MMIO!)
+        with_cnodes(|c| {
+            let _ = c.mint(idx, ObjKind::Console, 0, RIGHT_CONSOLE);
+            if grant_io_dma {
+                let _ = c.mint(idx, ObjKind::IoPort, 0, RIGHT_IO_PORT | RIGHT_DMA);
+            }
+        });
         let io_range: Option<(u16, u16)> = None;
-
-        // EVERY Ring 3 process runs at IOPL=0 (IF=1 -> 0x202).
-        // Hardware I/O access is strictly scoped by the TSS I/O Permission Bitmap (IOPB).
         let rflags: u64 = 0x202;
         let pid = (idx + 1) as u64;
         PROCS[idx] = Process {
             pid,
             idx,
+            cpu_affinity,
             name,
             state: ProcState::Runnable,
             cr3,
@@ -182,9 +184,10 @@ pub fn spawn(name: &'static str, elf_bytes: &[u8], grant_io_dma: bool) -> u64 {
         };
 
         kprintln!(
-            "[RING0] spawned pid={} name={} cr3={:#x} pcid={} iopl=0 iopb={:?}",
+            "[RING0] spawned pid={} name={} cpu={} cr3={:#x} pcid={} iopl=0 iopb={:?}",
             pid,
             name,
+            cpu_affinity,
             cr3,
             if syscall::pcid_enabled() { pid } else { 0 },
             io_range
@@ -194,73 +197,86 @@ pub fn spawn(name: &'static str, elf_bytes: &[u8], grant_io_dma: bool) -> u64 {
 }
 
 pub fn current() -> &'static mut Process {
-    unsafe { &mut PROCS[CURRENT_IDX] }
+    let cpu = smp::current_cpu_id();
+    unsafe { &mut PROCS[CURRENT_IDX[cpu]] }
 }
 
-/// Charge one LAPIC timer tick against the current process's verified `CpuBudget`.
-/// Preempts only when the process's time-slice budget is exhausted.
 pub fn on_timer_tick(frame: &mut TrapFrame) {
+    let cpu = smp::current_cpu_id();
     unsafe {
-        let cur = CURRENT_IDX;
+        let cur = CURRENT_IDX[cpu];
         let exhausted = (*(&raw mut CPU_BUDGETS)).consume_tick(cur);
         if exhausted {
-            BUDGET_PREEMPTS += 1;
+            BUDGET_PREEMPTS.fetch_add(1, Ordering::Relaxed);
             schedule(frame, false, 0);
         }
     }
 }
 
 pub fn kill_current_and_schedule(frame: &mut TrapFrame, code: u64) {
+    let cpu = smp::current_cpu_id();
     unsafe {
-        let cur = CURRENT_IDX;
+        let cur = CURRENT_IDX[cpu];
         let old_cr3 = PROCS[cur].cr3;
         PROCS[cur].state = ProcState::Killed;
         PROCS[cur].exit_code = code;
-        cnodes().clear_proc(cur);
+        with_cnodes(|c| c.clear_proc(cur));
         mm::destroy_user_address_space(cur, old_cr3);
-        schedule_next(frame);
+        schedule_next(cpu, frame);
     }
 }
 
 pub fn schedule(frame: &mut TrapFrame, exiting: bool, exit_code: u64) {
+    let cpu = smp::current_cpu_id();
     unsafe {
-        let cur = CURRENT_IDX;
+        let cur = CURRENT_IDX[cpu];
         PROCS[cur].frame = *frame;
         if exiting {
             let old_cr3 = PROCS[cur].cr3;
             PROCS[cur].state = ProcState::Exited;
             PROCS[cur].exit_code = exit_code;
-            cnodes().clear_proc(cur);
+            with_cnodes(|c| c.clear_proc(cur));
             mm::destroy_user_address_space(cur, old_cr3);
             kprintln!(
-                "[RING0] pid={} ({}) exited with code {} (address space reclaimed)",
+                "[RING0] cpu={} pid={} ({}) exited with code {} (address space reclaimed)",
+                cpu,
                 PROCS[cur].pid,
                 PROCS[cur].name,
                 exit_code
             );
         }
-        schedule_next(frame);
+        schedule_next(cpu, frame);
     }
 }
 
-unsafe fn schedule_next(frame: &mut TrapFrame) {
-    let cur = CURRENT_IDX;
+unsafe fn schedule_next(cpu: usize, frame: &mut TrapFrame) {
+    let cur = CURRENT_IDX[cpu];
     for step in 1..=PROC_COUNT {
         let cand = (cur + step) % PROC_COUNT;
-        if PROCS[cand].state == ProcState::Runnable {
-            CURRENT_IDX = cand;
-            gdt::apply_iopb(PROCS[cand].io_range);
+        if PROCS[cand].cpu_affinity == cpu && PROCS[cand].state == ProcState::Runnable {
+            CURRENT_IDX[cpu] = cand;
+            gdt::apply_iopb(cpu, PROCS[cand].io_range);
             syscall::set_user_cr3(PROCS[cand].cr3_with_pcid());
             *frame = PROCS[cand].frame;
             return;
         }
     }
 
-    let budget_preempts = BUDGET_PREEMPTS;
+    if cpu != 0 {
+        kprintln!("[RING0 SMP] AP core {} finished all pinned services — parking", cpu);
+        smp::mark_ap_done();
+        loop {
+            asm!("cli; hlt", options(nomem, nostack));
+        }
+    }
+
+    // BSP waits for all AP cores to finish & reclaim their pinned processes before final 0-leak check
+    smp::wait_aps_done();
+
     kprintln!(
         "[RING0] LAPIC preemption ticks observed: {} (budget preempts: {})",
         apic::ticks(),
-        budget_preempts
+        BUDGET_PREEMPTS.load(Ordering::Relaxed)
     );
     iommu::report_status();
     let (active_user, reclaimed, free_frames) = mm::memory_stats();
@@ -271,7 +287,7 @@ unsafe fn schedule_next(frame: &mut TrapFrame) {
         free_frames
     );
     assert!(active_user == 0, "physical frame leak detected!");
-    kprintln!("[RING0] all Ring 3 services finished cleanly — halting VM");
+    kprintln!("[RING0] all Ring 3 services finished cleanly across {} core(s) — halting VM", smp::online_cpus());
     qemu_exit(0x10);
 }
 
@@ -279,11 +295,21 @@ extern "C" {
     fn enter_first_user(frame_ptr: *const TrapFrame) -> !;
 }
 
-pub fn start_first_process() -> ! {
+pub fn start_first_process_on_cpu(cpu: usize) -> ! {
     unsafe {
-        CURRENT_IDX = 0;
-        gdt::apply_iopb(PROCS[0].io_range);
-        syscall::set_user_cr3(PROCS[0].cr3_with_pcid());
-        enter_first_user(&raw const PROCS[0].frame);
+        for idx in 0..PROC_COUNT {
+            if PROCS[idx].cpu_affinity == cpu && PROCS[idx].state == ProcState::Runnable {
+                CURRENT_IDX[cpu] = idx;
+                gdt::apply_iopb(cpu, PROCS[idx].io_range);
+                syscall::set_user_cr3(PROCS[idx].cr3_with_pcid());
+                enter_first_user(&raw const PROCS[idx].frame);
+            }
+        }
+        if cpu != 0 {
+            smp::mark_ap_done();
+        }
+        loop {
+            asm!("cli; hlt", options(nomem, nostack));
+        }
     }
 }

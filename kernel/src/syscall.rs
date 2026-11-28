@@ -12,38 +12,17 @@ use crate::kprintln;
 use crate::mm;
 use crate::proc::{self, TrapFrame};
 use crate::serial;
+use crate::smp;
 
 const MSR_EFER: u32 = 0xC000_0080;
 const MSR_STAR: u32 = 0xC000_0081;
 const MSR_LSTAR: u32 = 0xC000_0082;
 const MSR_FMASK: u32 = 0xC000_0084;
 
-#[link_section = ".data.kpti"]
-#[no_mangle]
-static mut KPTI_KERNEL_CR3: u64 = 0;
-
-#[link_section = ".data.kpti"]
-#[no_mangle]
-static mut KPTI_USER_CR3: u64 = 0;
-
-#[link_section = ".data.kpti"]
-#[no_mangle]
-static mut KPTI_TRAP_STACK_TOP: u64 = 0;
-
-#[link_section = ".data.kpti"]
-#[no_mangle]
-static mut KPTI_USER_RSP: u64 = 0;
-
-#[link_section = ".data.kpti"]
-#[no_mangle]
-static mut KPTI_SCRATCH_RAX: u64 = 0;
-
 static mut PCID_ACTIVE: bool = false;
 
 pub fn set_user_cr3(cr3_val: u64) {
-    unsafe {
-        KPTI_USER_CR3 = cr3_val;
-    }
+    smp::set_user_cr3(cr3_val);
 }
 
 pub fn pcid_enabled() -> bool {
@@ -60,15 +39,15 @@ global_asm!(
 
 .global syscall_entry
 syscall_entry:
-    mov [rip + KPTI_USER_RSP], rsp
-    mov [rip + KPTI_SCRATCH_RAX], rax
-    mov rax, [rip + KPTI_KERNEL_CR3]
+    mov gs:[24], rsp
+    mov gs:[32], rax
+    mov rax, gs:[0]
     mov cr3, rax
-    mov rax, [rip + KPTI_SCRATCH_RAX]
-    mov rsp, [rip + KPTI_TRAP_STACK_TOP]
+    mov rax, gs:[32]
+    mov rsp, gs:[16]
 
     push 0x1B
-    push qword ptr [rip + KPTI_USER_RSP]
+    push qword ptr gs:[24]
     push r11
     push 0x23
     push rcx
@@ -110,7 +89,7 @@ kpti_return:
     pop rbx
     test qword ptr [rsp + 16], 3
     jz 1f
-    mov rax, [rip + KPTI_USER_CR3]
+    mov rax, gs:[8]
     mov cr3, rax
 1:
     pop rax
@@ -118,7 +97,7 @@ kpti_return:
 
 .global enter_first_user
 enter_first_user:
-    mov rsp, [rip + KPTI_TRAP_STACK_TOP]
+    mov rsp, gs:[16]
     sub rsp, 160
     mov rsi, rdi
     mov rdi, rsp
@@ -223,22 +202,37 @@ fn write_user_u64(user_ptr: u64, val: u64) -> bool {
     mm::write_user_u64_phys(cr3, user_ptr, val)
 }
 
+unsafe fn init_syscall_msrs() {
+    let efer = rdmsr(MSR_EFER);
+    wrmsr(MSR_EFER, efer | 1); // EFER.SCE
+
+    let star = (0x0010u64 << 48) | ((KERNEL_CS as u64) << 32);
+    wrmsr(MSR_STAR, star);
+    wrmsr(MSR_LSTAR, syscall_entry as *const () as u64);
+
+    // Mask IF (0x200) and AC (0x40000) on SYSCALL entry for SMAP enforcement
+    wrmsr(MSR_FMASK, 0x40200);
+}
+
 pub fn init() {
+    smp::init_cpu_gs(0, boot::boot_pml4_phys(), gdt::trap_stack_top(0));
     unsafe {
-        KPTI_KERNEL_CR3 = boot::boot_pml4_phys();
-        KPTI_TRAP_STACK_TOP = gdt::trap_stack_top();
-
-        let efer = rdmsr(MSR_EFER);
-        wrmsr(MSR_EFER, efer | 1); // EFER.SCE
-
-        let star = (0x0010u64 << 48) | ((KERNEL_CS as u64) << 32);
-        wrmsr(MSR_STAR, star);
-        wrmsr(MSR_LSTAR, syscall_entry as *const () as u64);
-
-        // Mask IF (0x200) and AC (0x40000) on SYSCALL entry for SMAP enforcement
-        wrmsr(MSR_FMASK, 0x40200);
+        init_syscall_msrs();
     }
     init_cpu_hardening();
+}
+
+pub fn init_ap() {
+    unsafe {
+        init_syscall_msrs();
+        let mut cr4: u64;
+        asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack));
+        if PCID_ACTIVE {
+            cr4 |= 1 << 17;
+        }
+        cr4 |= (1 << 20) | (1 << 21); // SMEP | SMAP (matching BSP)
+        asm!("mov cr4, {}", in(reg) cr4, options(nomem, nostack));
+    }
 }
 
 #[no_mangle]
@@ -290,7 +284,7 @@ extern "C" fn syscall_dispatch(frame: &mut TrapFrame) {
                     return;
                 }
             }
-            let cap_slot = match proc::cnodes().mint(p.idx, ObjKind::Shmem, obj_id, rights) {
+            let cap_slot = match proc::with_cnodes(|c| c.mint(p.idx, ObjKind::Shmem, obj_id, rights)) {
                 Ok(slot) => slot,
                 Err(_) => {
                     frame.rax = (-12i64) as u64;
@@ -311,7 +305,7 @@ extern "C" fn syscall_dispatch(frame: &mut TrapFrame) {
             let cap_slot = a0 as usize;
             let vaddr_hint = a1;
 
-            let entry = match proc::cnodes().lookup(p.idx, cap_slot, ObjKind::Shmem, RIGHT_READ) {
+            let entry = match proc::with_cnodes(|c| c.lookup(p.idx, cap_slot, ObjKind::Shmem, RIGHT_READ)) {
                 Ok(e) => e,
                 Err(_) => {
                     frame.rax = (-13i64) as u64; // EPERM
@@ -341,21 +335,21 @@ extern "C" fn syscall_dispatch(frame: &mut TrapFrame) {
                     return;
                 }
             };
-            match proc::cnodes().grant(p.idx, src_slot, dst_idx, req_rights) {
+            match proc::with_cnodes(|c| c.grant(p.idx, src_slot, dst_idx, req_rights)) {
                 Ok(dst_slot) => frame.rax = dst_slot as u64,
                 Err(_) => frame.rax = (-13i64) as u64, // EPERM (escalation or missing RIGHT_GRANT)
             }
         }
         SYS_CAP_FIND_SHMEM => {
             let p = proc::current();
-            match proc::cnodes().find_first(p.idx, ObjKind::Shmem) {
+            match proc::with_cnodes(|c| c.find_first(p.idx, ObjKind::Shmem)) {
                 Some(slot) => frame.rax = slot as u64,
                 None => frame.rax = (-2i64) as u64, // ENOENT
             }
         }
         SYS_CAP_REVOKE => {
             let p = proc::current();
-            match proc::cnodes().revoke(p.idx, a0 as usize) {
+            match proc::with_cnodes(|c| c.revoke(p.idx, a0 as usize)) {
                 Ok(()) => frame.rax = 0,
                 Err(_) => frame.rax = (-13i64) as u64,
             }
@@ -372,7 +366,7 @@ extern "C" fn syscall_dispatch(frame: &mut TrapFrame) {
         SYS_MAP_NIC_MMIO => {
             let out_ptr = a0;
             let p = proc::current();
-            if proc::cnodes().find_first(p.idx, ObjKind::IoPort).is_none() {
+            if proc::with_cnodes(|c| c.find_first(p.idx, ObjKind::IoPort)).is_none() {
                 frame.rax = (-13i64) as u64; // EPERM
                 return;
             }

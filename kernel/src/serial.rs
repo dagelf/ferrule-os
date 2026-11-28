@@ -1,7 +1,10 @@
 use core::arch::asm;
 use core::fmt;
 
+use crate::smp::SpinLock;
+
 const COM1: u16 = 0x3F8;
+static SERIAL_LOCK: SpinLock = SpinLock::new();
 
 #[inline]
 unsafe fn outb(port: u16, val: u8) {
@@ -27,7 +30,7 @@ pub fn init() {
     }
 }
 
-pub fn write_byte(b: u8) {
+fn write_byte_unlocked(b: u8) {
     unsafe {
         while (inb(COM1 + 5) & 0x20) == 0 {}
         outb(COM1, b);
@@ -35,11 +38,12 @@ pub fn write_byte(b: u8) {
 }
 
 pub fn write_bytes(bytes: &[u8]) {
+    let _g = SERIAL_LOCK.lock();
     for &b in bytes {
         if b == b'\n' {
-            write_byte(b'\r');
+            write_byte_unlocked(b'\r');
         }
-        write_byte(b);
+        write_byte_unlocked(b);
     }
 }
 
@@ -47,16 +51,29 @@ pub struct SerialWriter;
 
 impl fmt::Write for SerialWriter {
     fn write_str(&mut self, s: &str) -> fmt::Result {
-        write_bytes(s.as_bytes());
+        for &b in s.as_bytes() {
+            if b == b'\n' {
+                write_byte_unlocked(b'\r');
+            }
+            write_byte_unlocked(b);
+        }
         Ok(())
     }
+}
+
+pub fn with_lock<F: FnOnce(&mut SerialWriter)>(f: F) {
+    let _g = SERIAL_LOCK.lock();
+    let mut w = SerialWriter;
+    f(&mut w);
 }
 
 #[macro_export]
 macro_rules! kprintln {
     ($($arg:tt)*) => {{
-        use core::fmt::Write;
-        let _ = core::writeln!($crate::serial::SerialWriter, $($arg)*);
+        $crate::serial::with_lock(|w| {
+            use core::fmt::Write;
+            let _ = core::writeln!(w, $($arg)*);
+        });
     }};
 }
 

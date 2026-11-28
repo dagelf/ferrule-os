@@ -6,6 +6,7 @@ use crate::gdt::KERNEL_CS;
 use crate::kprintln;
 use crate::proc::{self, TrapFrame};
 use crate::serial::qemu_exit;
+use crate::smp;
 
 #[repr(C, packed)]
 #[derive(Copy, Clone)]
@@ -54,14 +55,6 @@ struct IdtPtr {
 #[link_section = ".data.kpti"]
 static mut IDT: [IdtEntry; 48] = [IdtEntry::empty(); 48];
 
-#[link_section = ".data.kpti"]
-#[no_mangle]
-static mut EXC_VEC_SCRATCH: u64 = 0;
-
-#[link_section = ".data.kpti"]
-#[no_mangle]
-static mut EXC_ERR_SCRATCH: u64 = 0;
-
 extern "C" {
     fn isr_ud();
     fn isr_df();
@@ -77,16 +70,16 @@ global_asm!(
 .macro ISR_NOERR name, vec
 .global \name
 \name:
-    mov qword ptr [rip + EXC_VEC_SCRATCH], \vec
-    mov qword ptr [rip + EXC_ERR_SCRATCH], 0
+    mov qword ptr gs:[40], \vec
+    mov qword ptr gs:[48], 0
     jmp exception_common
 .endm
 
 .macro ISR_ERR name, vec
 .global \name
 \name:
-    mov qword ptr [rip + EXC_VEC_SCRATCH], \vec
-    pop qword ptr [rip + EXC_ERR_SCRATCH]
+    mov qword ptr gs:[40], \vec
+    pop qword ptr gs:[48]
     jmp exception_common
 .endm
 
@@ -98,7 +91,7 @@ ISR_ERR   isr_pf, 14
 exception_common:
     cld
     push rax
-    mov rax, [rip + KPTI_KERNEL_CR3]
+    mov rax, gs:[0]
     mov cr3, rax
     push rbx
     push rcx
@@ -116,8 +109,8 @@ exception_common:
     push r15
 
     mov rdi, rsp
-    mov rsi, [rip + EXC_VEC_SCRATCH]
-    mov rdx, [rip + EXC_ERR_SCRATCH]
+    mov rsi, gs:[40]
+    mov rdx, gs:[48]
     mov rcx, cr2
     call exception_handler
     jmp kpti_return
@@ -126,7 +119,7 @@ exception_common:
 isr_timer:
     cld
     push rax
-    mov rax, [rip + KPTI_KERNEL_CR3]
+    mov rax, gs:[0]
     mov cr3, rax
     push rbx
     push rcx
@@ -153,7 +146,6 @@ isr_timer:
 extern "C" fn timer_interrupt_handler(frame: &mut TrapFrame) {
     apic::eoi();
     apic::on_tick();
-    // Charge bounded per-process CPU budget; preempt when slice is exhausted
     if (frame.cs & 3) == 3 {
         proc::on_timer_tick(frame);
     }
@@ -162,19 +154,22 @@ extern "C" fn timer_interrupt_handler(frame: &mut TrapFrame) {
 #[no_mangle]
 extern "C" fn exception_handler(frame: &mut TrapFrame, vec: u64, err: u64, cr2: u64) {
     let cpl = frame.cs & 3;
+    let cpu = smp::current_cpu_id();
     let p = proc::current();
 
     if cpl == 3 {
         match vec {
             13 => kprintln!(
-                "[RING0 CONTAINED] killed pid={} ({}) on #GP err={:#x} RIP={:#x} (IOPL=0 / privilege violation)",
+                "[RING0 CONTAINED] cpu={} killed pid={} ({}) on #GP err={:#x} RIP={:#x} (IOPL=0 / privilege violation)",
+                cpu,
                 p.pid,
                 p.name,
                 err,
                 frame.rip
             ),
             14 => kprintln!(
-                "[RING0 CONTAINED] killed pid={} ({}) on #PF err={:#x} RIP={:#x} CR2={:#x} (KPTI / MMU isolation enforced)",
+                "[RING0 CONTAINED] cpu={} killed pid={} ({}) on #PF err={:#x} RIP={:#x} CR2={:#x} (KPTI / MMU isolation enforced)",
+                cpu,
                 p.pid,
                 p.name,
                 err,
@@ -182,7 +177,8 @@ extern "C" fn exception_handler(frame: &mut TrapFrame, vec: u64, err: u64, cr2: 
                 cr2
             ),
             _ => kprintln!(
-                "[RING0 CONTAINED] killed pid={} ({}) on vec={} err={:#x} RIP={:#x}",
+                "[RING0 CONTAINED] cpu={} killed pid={} ({}) on vec={} err={:#x} RIP={:#x}",
+                cpu,
                 p.pid,
                 p.name,
                 vec,
@@ -195,13 +191,24 @@ extern "C" fn exception_handler(frame: &mut TrapFrame, vec: u64, err: u64, cr2: 
     }
 
     kprintln!(
-        "[RING0 FATAL] vec={} err={:#x} RIP={:#x} CR2={:#x} CPL=0",
+        "[RING0 FATAL] cpu={} vec={} err={:#x} RIP={:#x} CR2={:#x} CPL=0",
+        cpu,
         vec,
         err,
         frame.rip,
         cr2
     );
     qemu_exit(2);
+}
+
+pub fn load_idt() {
+    unsafe {
+        let ptr = IdtPtr {
+            limit: (size_of::<[IdtEntry; 48]>() - 1) as u16,
+            base: &raw const IDT as u64,
+        };
+        asm!("lidt [{0}]", in(reg) &ptr, options(nostack));
+    }
 }
 
 pub fn init() {
@@ -211,11 +218,6 @@ pub fn init() {
         IDT[13] = IdtEntry::new(isr_gp as *const () as u64);
         IDT[14] = IdtEntry::new(isr_pf as *const () as u64);
         IDT[apic::TIMER_VECTOR as usize] = IdtEntry::new(isr_timer as *const () as u64);
-
-        let ptr = IdtPtr {
-            limit: (size_of::<[IdtEntry; 48]>() - 1) as u16,
-            base: &raw const IDT as u64,
-        };
-        asm!("lidt [{0}]", in(reg) &ptr, options(nostack));
     }
+    load_idt();
 }
