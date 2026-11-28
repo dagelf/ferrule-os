@@ -1,2 +1,138 @@
-# ferrule-os
-Minimal capability-oriented x86-64 Rust microkernel with Ring 3 zero-copy DAG networking, lock-free conntrack, POSIX sandbox, and Intel VT-d IOMMU isolation
+# Ferrule
+
+**Ferrule** is a minimal, capability-oriented x86-64 microkernel written from first principles in `#![no_std]` Rust with zero external crate dependencies.
+
+Just as Rust makes single-writer memory ownership a structural rule rather than a convention, Ferrule treats **resource ownership, authority attenuation, and acyclic zero-copy dataflow** as the core rules of the OS boundary:
+
+- **Minimal Ring 0 (~1,920 LOC)**: No POSIX, no VFS, no network stack, no device drivers, no heap allocator, and no global locks. Ring 0 is strictly a hardware protection and capability ledger (`CR3`, `W^X`/`NX`, `SMEP`/`SMAP`, `IOPL=0` + TSS IOPB, LAPIC preemption, Intel VT-d IOMMU, and unforgeable CNode capabilities).
+- **Stateful & legacy services in Ring 3 sandboxes**: Drivers (`nic_driver`), stateful connection tracking (`conntrack`), and POSIX compatibility (`posix_sandbox`) run as isolated Ring 3 ELF processes in separate `CR3` address spaces.
+- **Zero-copy, lock-free acyclic DAG networking**: Packet buffers live in a single contiguous physical `PacketPool` dual-mapped at distinct virtual addresses across Ring 3 services. Buffer ownership moves strictly forward over cache-line-aligned lock-free SPSC rings (`NIC -> conntrack -> POSIX -> NIC`) with canonicalized 5-tuple hashing into single-writer conntrack shards (zero copies, zero spinlocks).
+- **Pure `unsafe`-free security model (`kernel_model`)**: Capability delegation, right attenuation, `W^X`/spatial boundaries, and IOMMU DMA invariants live in a `#![forbid(unsafe_code)]` crate shared directly between Ring 0, host property/fuzz tests, and `#[cfg(kani)]` proof harnesses.
+
+---
+
+## Architecture
+
+```text
++------------------------------------------------------------------------------+
+| Ring 3 (CPL=3, IOPL=0, 0 x86 I/O ports, separate CR3 address spaces)         |
+|                                                                              |
+|  +------------------+   SPSC (rx_to_ct)   +------------------+               |
+|  |   nic_driver     | ==================> |    conntrack     |               |
+|  | VirtIO 1.0 MMIO  |                     | 4 single-writer  |               |
+|  | VA: 0x4000_0000  | <================== | shards (0 locks) |               |
+|  +--------+---------+   SPSC (ct_free)    | VA: 0x5000_0000  |               |
+|           ^                               +--------+---------+               |
+|           | SPSC (posix_free)                      | SPSC (ct_to_posix)      |
+|           |                                        v                         |
+|           |                               +------------------+               |
+|           +============================== |  posix_sandbox   |               |
+|                                           | Ring 3 VFS +     |               |
+|  +------------------+                     | zero-copy sockets|               |
+|  |   fault_probe    | (adversarial tests) | VA: 0x6000_0000  |               |
+|  +------------------+                     +------------------+               |
+|                                                                              |
+|  All three networking services dual-map the SAME physical PacketPool frames  |
+|  via attenuated CNode capabilities (0 payload copies across the entire DAG). |
++------------------------------------------------------------------------------+
+                                     |
+                           SYSCALL / LAPIC IRQ
+                                     v
++------------------------------------------------------------------------------+
+| Ring 0 Microkernel (kernel/ + kernel_model/)                                 |
+|  - Unforgeable per-process CNode capabilities (mint / grant / revoke)        |
+|  - EFER.NXE (W^X), SMEP, SMAP + stac/clac checked user copies                |
+|  - IOPL=0 everywhere + 8 KiB all-deny TSS I/O Permission Bitmap              |
+|  - LAPIC periodic timer preemption (vec 0x20)                                |
+|  - Intel VT-d IOMMU (39-bit 3-level SL page tables, DMA restricted to NIC)   |
+|  - Hardware fault containment (#PF / #GP kills only the offending Ring 3 PID)|
++------------------------------------------------------------------------------+
+```
+
+### Why Ring 0 + Ring 3 (and not Rings 1 & 2)?
+
+On x86-64, hardware paging only distinguishes User (Ring 3) from Supervisor (Rings 0–2) and segment limits are disabled, so Rings 1 and 2 carry Ring 0 memory privilege while forcing Ring 3 communication to trap through Ring 0 anyway. Ferrule uses only Ring 0 (minimal hardware TCB) and Ring 3 (isolated per-`CR3` services).
+
+---
+
+## Ring 0 Security Model
+
+| Mechanism | Implementation | Verified By |
+| :--- | :--- | :--- |
+| **Unforgeable Capabilities (CNode)** | Per-process capability table (`kernel_model::CNodeTable`) with monotonic right attenuation (`R`, `W`, `X`, `GRANT`, `DMA`, `IO`, `CONSOLE`) and revocation | Host exhaustive 16,384-pair attenuation test + 50,000-op randomized fuzz test + live `fault_probe` (`-13 EPERM`) |
+| **CPU Hardening (`NX`, `W^X`, `SMEP`, `SMAP`)** | `EFER.NXE` enabled at boot; `validate_user_mapping` rejects `W+X` and non-user VAs; `CR4.SMEP`/`CR4.SMAP` enabled with `stac`/`clac` user copies and `FMASK` clearing `AC` | Confirmed active at boot (`NX=on W^X=on SMEP=on SMAP=on`) + host `wx_and_spatial_isolation_invariants` |
+| **Intel VT-d IOMMU DMA Isolation** | 39-bit 3-level Second-Level page tables (`TES=1`); QEMU `virtio-net-pci` runs with `disable-legacy=on,iommu_platform=on` (`VIRTIO_F_ACCESS_PLATFORM=1`); `validate_dma_mapping` forbids Ring 0 RAM (`< 0x800000`) | Real VirtIO 1.0 ARP TX/RX DMA translated through VT-d (`mapped_dma_pages=42`, `FSTS=0x0`, 0 DMA faults) |
+| **Zero `IOPL=3` / Zero Ring 3 I/O Ports** | Every Ring 3 process runs at `IOPL=0` with an 8 KiB all-deny TSS I/O Permission Bitmap; `nic_driver` uses capability-mapped VirtIO 1.0 MMIO (`BAR4`) | `fault_probe` executes `in al, 0x3F8` -> hardware `#GP`, contained by killing only `fault_probe` |
+| **LAPIC Timer Preemption** | Periodic LAPIC timer on vector `0x20` preempts Ring 3 processes | `fault_probe` runs a non-yielding spinloop and is preempted (`ticks 1 -> 3`) |
+| **Fault Containment** | Ring 3 `#PF` and `#GP` kill only the offending process and schedule the next runnable service | `fault_probe` is killed on `#GP` while `nic_driver`, `conntrack`, and `posix_sandbox` complete all 8 packets and exit with code `0` |
+
+---
+
+## Repository Layout
+
+| Path | LOC | Purpose |
+| :--- | ---: | :--- |
+| `kernel_model/` | ~490 | `#![forbid(unsafe_code)]` pure state machine: `CNodeTable`, `validate_user_mapping`, `validate_dma_mapping`, host invariant/fuzz tests, and `#[cfg(kani)]` harnesses |
+| `kernel/` | ~1,920 | Ring 0 x86-64 microkernel: Multiboot1 boot, GDT + 8 KiB TSS IOPB, IDT, LAPIC timer, Intel VT-d IOMMU, 4-level paging, ELF loader, capability syscalls, scheduler |
+| `shared/` | ~515 | Shared `#![no_std]` ABI: dual-mapped `PacketPool`, lock-free `SpscRing`, canonical `FlowKey`, and `SYSCALL` wrappers |
+| `user/nic_driver/` | ~505 | Ring 3 VirtIO 1.0 MMIO `virtio-net` driver (`IOPL=0`, `ACCESS_PLATFORM=1`), capability delegation, zero-copy DMA RX/TX |
+| `user/conntrack/` | ~330 | Ring 3 lock-free DAG connection tracker: 4 single-writer shards, symmetric 5-tuple hashing, monotonic TCP/UDP state machine, port-23 drop policy |
+| `user/posix_sandbox/` | ~200 | Ring 3 POSIX shim: in-memory VFS (`open`/`read`/`close`) and zero-copy sockets reading directly from dual-mapped `PacketPool` slots |
+| `user/fault_probe/` | ~95 | Adversarial Ring 3 service exercising capability escalation, unowned/revoked slots, unauthorized MMIO mapping, non-yielding preemption, and illegal I/O port `#GP` |
+| `run.sh` | — | Runs `kernel_model` host tests, builds all Ring 3 ELFs and Ring 0, and boots QEMU (`q35` + `intel-iommu` + `virtio-net-pci`) |
+
+---
+
+## Quick Start
+
+### Prerequisites
+
+- Rust nightly/stable toolchain with the `x86_64-unknown-none` target (`rustup target add x86_64-unknown-none`)
+- GNU `objcopy` (`binutils`)
+- `qemu-system-x86_64` (QEMU with `q35`, `intel-iommu`, and `virtio-net-pci` support)
+
+### Build, Verify, and Boot in QEMU
+
+```bash
+./run.sh
+```
+
+`run.sh` runs three stages:
+
+1. **Host verification**: `cargo test -p kernel_model --target x86_64-unknown-linux-gnu` (5 tests covering capability attenuation, cross-process isolation, `W^X`, DMA domain boundaries, and 50,000 randomized capability operations).
+2. **Cross-compilation**: Builds all 4 static Ring 3 ELFs (`nic_driver`, `conntrack`, `posix_sandbox`, `fault_probe`) and embeds them into the Ring 0 kernel image (`target/ferrule-kernel.elf`).
+3. **QEMU execution**: Boots `qemu-system-x86_64 -machine q35,kernel-irqchip=split -cpu max -device intel-iommu,aw-bits=39 -device virtio-net-pci,netdev=net0,disable-legacy=on,iommu_platform=on` and verifies clean VM exit (`guest exit_code=0x10`).
+
+### Expected Boot Output (Excerpt)
+
+```text
+================================================================
+  Ferrule Microkernel v0.3 (x86-64, full Ring 0 security model)
+  CNode | W^X | SMEP/SMAP | IOPL=0 IOPB | LAPIC Preempt | VT-d
+================================================================
+[RING0] hardware hardening: NX=on W^X=on SMEP=on SMAP=on
+[RING0] LAPIC periodic timer preemption enabled (vec=0x20)
+[RING0] PCI VirtIO 1.0 virtio-net at 00:02.0 (1af4:1041) BAR4 MMIO=0xfe000000 (common=0x0 notify=0x3000 dev=0x2000)
+[RING0] Intel VT-d IOMMU enabled: ver=1.0 cap=0xd2008c22260206 TES=1 FSTS=0x0 (DMA restricted to granted buffers)
+[RING0] spawned pid=1 name=nic_driver cr3=0x803000 iopl=0 iopb=None
+[RING0] spawned pid=2 name=conntrack cr3=0x81d000 iopl=0 iopb=None
+[RING0] spawned pid=3 name=posix_sandbox cr3=0x837000 iopl=0 iopb=None
+[RING0] spawned pid=4 name=fault_probe cr3=0x851000 iopl=0 iopb=None
+...
+[NIC R3] VirtIO 1.0 MMIO active (IOPL=0, 0 I/O ports, ACCESS_PLATFORM=1) mac=52:54:00:12:34:56 rxq=256 txq=256
+[NIC R3] transmitted real ARP request (54 bytes) via virtio-net DMA slot=32
+[NIC R3] hardware DMA RX into dual-mapped slot=0 len=64 ethertype=0x0806 (zero-copy!)
+[CT  R3] done: processed=8 allowed=7 dropped=1 (0 spinlocks, 0 copies)
+[PSX R3] done: delivered=7 packets via zero-copy Ring 3 sockets
+[PRB R3] Test 1 PASS: capability escalation (R -> RW) denied (err=-13)
+[PRB R3] Test 2 PASS: unowned cap_slot=9 denied (err=-13)
+[PRB R3] Test 3 PASS: revoked cap_slot=1 denied (err=-13)
+[PRB R3] Test 4 PASS: unauthorized NIC MMIO map denied (err=-13)
+[PRB R3] Test 5 PASS: preempted by LAPIC timer without yielding (ticks 1 -> 3)
+[PRB R3] Test 6: attempting unauthorized I/O port read (0x3F8) at IOPL=0...
+[RING0 CONTAINED] killed pid=4 (fault_probe) on #GP err=0x0 RIP=0x1000028a (IOPL=0 / privilege violation)
+[NIC R3] reclaimed 8 slots (from_ct=1, from_posix=7) with ZERO copies & ZERO spinlocks
+[RING0] LAPIC preemption ticks observed: 3
+[RING0] VT-d IOMMU summary: mapped_dma_pages=42 FSTS=0x0 (0 DMA faults)
+[RING0] all Ring 3 services finished cleanly — halting VM
+```
