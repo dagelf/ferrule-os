@@ -245,7 +245,7 @@ extern "C" fn syscall_dispatch(frame: &mut TrapFrame) {
                 frame.rax = (-13i64) as u64;
                 return;
             }
-            let mut buf = [0u8; 512];
+            let mut buf = [0u8; LOG_BUFFER_BYTES];
             let len = (a1 as usize).min(buf.len());
             if !copy_from_user(&mut buf[..len], a0) {
                 frame.rax = (-14i64) as u64;
