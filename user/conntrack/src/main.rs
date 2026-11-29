@@ -298,9 +298,10 @@ pub extern "C" fn _start() -> ! {
         let key = FlowKey::canonical(0x0A00_020F, 0x0A00_0202, sport, 443, 6);
         let hash = key.symmetric_hash();
         let sid = (hash as usize) & (NUM_SHARDS - 1);
-        let (_, st, _) = shards[sid].lookup_or_insert(sid as u8, key, hash, 6, 0x10, t0);
-        let (v, _) = firewall.evaluate(0x0A00_020F, 0x0A00_0202, 6, 443, st);
-        if v == Verdict::Allow {
+        let (_, (verdict, _)) = shards[sid].track(sid as u8, key, hash, 6, 0x10, t0, |state| {
+            firewall.evaluate(0x0A00_020F, 0x0A00_0202, 6, 443, state)
+        });
+        if verdict == Verdict::Allow {
             bench_allowed += 1;
         }
     }
