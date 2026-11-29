@@ -82,8 +82,9 @@ pub fn probe_virtio_net() -> Option<NicPciInfo> {
             let vendor = (id & 0xFFFF) as u16;
             let device_id = (id >> 16) as u16;
             if vendor == 0x1AF4 && device_id == 0x1041 {
-                let cmd = pci_read32(0, dev, 0, 0x04);
-                pci_write32(0, dev, 0, 0x04, cmd | 0x06); // Memory Space + Bus Master
+                // Keep bus mastering disabled until this device is bound to its DMA domain.
+                let cmd = pci_read32(0, dev, 0, 0x04) & 0xffff;
+                pci_write32(0, dev, 0, 0x04, (cmd | 0x02) & !0x04);
 
                 let mut layout = VirtioMmioLayout::default();
                 let mut bar_idx: u8 = 4;
@@ -155,6 +156,7 @@ pub fn init_vtd() {
     unsafe {
         let ver = read_volatile(VTD_VER as *const u32);
         if ver == 0 || ver == 0xFFFF_FFFF {
+            assert!(nic_info().is_none(), "virtio-net requires Intel VT-d DMA isolation");
             kprintln!("[RING0] Intel VT-d DMAR not present at {:#x}", VTD_BASE);
             return;
         }
@@ -197,6 +199,10 @@ pub fn init_vtd() {
         while (read_volatile(VTD_GSTS as *const u32) & GSTS_TES) == 0 {}
 
         IOMMU_ENABLED = true;
+        if let Some(nic) = NIC_INFO {
+            let cmd = pci_read32(0, nic.dev, 0, 0x04) & 0xffff;
+            pci_write32(0, nic.dev, 0, 0x04, cmd | 0x04);
+        }
         let fsts = read_volatile(VTD_FSTS as *const u32);
         kprintln!(
             "[RING0] Intel VT-d IOMMU enabled: ver={}.{} cap={:#x} TES=1 FSTS={:#x} (DMA restricted to granted buffers)",
@@ -218,11 +224,11 @@ unsafe fn flush_iotlb(ecap: u64) {
 
 /// Map a capability-owned contiguous physical range into the NIC's VT-d DMA domain.
 /// Enforces `kernel_model::validate_dma_mapping` so Ring 0 RAM can NEVER be DMA-mapped.
-pub fn map_nic_dma_range(phys_base: u64, num_pages: usize) -> Result<(), i64> {
+pub unsafe fn map_nic_dma_range(phys_base: u64, num_pages: usize) -> Result<(), i64> {
     let base = validate_dma_mapping(phys_base, num_pages).map_err(|_| -13i64)?;
     unsafe {
         if !IOMMU_ENABLED {
-            return Ok(());
+            return if nic_info().is_none() { Ok(()) } else { Err(-19) };
         }
         for i in 0..num_pages {
             let pa = base + (i * PAGE_SIZE) as u64;
@@ -290,7 +296,7 @@ unsafe fn ensure_sl_table(entry: *mut u64) -> *mut u64 {
     if (val & SL_RW) != 0 {
         (val & 0x000F_FFFF_FFFF_F000) as *mut u64
     } else {
-        let frame = mm::alloc_frame();
+        let frame = mm::alloc_dma_table_frame();
         VTD_TABLE_FRAMES += 1;
         *entry = frame | SL_RW;
         frame as *mut u64
@@ -303,6 +309,8 @@ pub fn report_status() {
             let fsts = read_volatile(VTD_FSTS as *const u32);
             let mapped = core::ptr::read(&raw const DMA_MAPPED_PAGES);
             let unmapped = core::ptr::read(&raw const DMA_UNMAPPED_PAGES);
+            assert_eq!(fsts, 0, "VT-d fault status");
+            assert_eq!(mapped, unmapped, "unreclaimed DMA mappings");
             kprintln!(
                 "[RING0] VT-d IOMMU summary: mapped_dma_pages={} unmapped_dma_pages={} FSTS={:#x} (0 DMA faults)",
                 mapped,

@@ -55,8 +55,7 @@ pub fn advance_state(cur: FlowState, proto: u8, tcp_flags: u8) -> FlowState {
         let fin_rst = (tcp_flags & 0x05) != 0;
         match cur {
             FlowState::New if syn && !ack => FlowState::SynRecv,
-            FlowState::SynRecv if syn && ack => FlowState::Established,
-            FlowState::New | FlowState::SynRecv if ack => FlowState::Established,
+            FlowState::SynRecv if ack => FlowState::Established,
             FlowState::Established if fin_rst => FlowState::Closing,
             other => other,
         }
@@ -91,52 +90,68 @@ impl ConntrackShard {
         tcp_flags: u8,
         now: u64,
     ) -> (u32, FlowState, u32) {
+        let (flow, _) = self.track(shard_id, key, hash, proto, tcp_flags, now, |_| {
+            (Verdict::Allow, 0)
+        });
+        flow
+    }
+
+    /// Evaluate the candidate transition before committing it. Denied packets cannot
+    /// create a flow, refresh its lifetime, or advance its state.
+    pub fn track(
+        &mut self,
+        shard_id: u8,
+        key: FlowKey,
+        hash: u32,
+        proto: u8,
+        tcp_flags: u8,
+        now: u64,
+        evaluate: impl FnOnce(FlowState) -> (Verdict, u64),
+    ) -> ((u32, FlowState, u32), (Verdict, u64)) {
         let start = (hash as usize) & SHARD_MASK;
         let mut first_free: Option<usize> = None;
 
         for probe in 0..SHARD_BUCKETS {
             let idx = (start + probe) & SHARD_MASK;
             let e = &mut self.entries[idx];
-            if e.occupied {
-                if now.saturating_sub(e.last_seen) > FLOW_TIMEOUT_TICKS {
-                    e.state = FlowState::Expired;
-                    e.occupied = false;
-                    self.active_flows = self.active_flows.saturating_sub(1);
-                    if first_free.is_none() {
-                        first_free = Some(idx);
-                    }
-                    continue;
+            if e.occupied && now.saturating_sub(e.last_seen) > FLOW_TIMEOUT_TICKS {
+                e.state = FlowState::Expired;
+                e.occupied = false;
+                self.active_flows -= 1;
+            }
+            if !e.occupied {
+                first_free.get_or_insert(idx);
+                // A previously occupied bucket can have live collisions beyond it.
+                if e.state != FlowState::Expired {
+                    break;
                 }
-                if e.hash == hash && e.key == key {
-                    e.packets += 1;
-                    e.last_seen = now;
-                    e.state = advance_state(e.state, proto, tcp_flags);
-                    return (e.flow_id, e.state, e.packets);
-                }
-            } else {
-                let target = first_free.unwrap_or(idx);
-                let flow_id = ((shard_id as u32) << 16) | self.next_local_id;
-                self.next_local_id += 1;
-                let init_state = advance_state(FlowState::New, proto, tcp_flags);
-                self.entries[target] = FlowEntry {
-                    occupied: true,
-                    hash,
-                    flow_id,
-                    key,
-                    state: init_state,
-                    packets: 1,
-                    last_seen: now,
+            } else if e.hash == hash && e.key == key {
+                let candidate = if proto == 17 {
+                    FlowState::Established
+                } else {
+                    advance_state(e.state, proto, tcp_flags)
                 };
-                self.active_flows += 1;
-                return (flow_id, init_state, 1);
+                let decision = evaluate(candidate);
+                if decision.0 == Verdict::Allow {
+                    e.packets = e.packets.saturating_add(1);
+                    e.last_seen = now;
+                    e.state = candidate;
+                }
+                return ((e.flow_id, e.state, e.packets), decision);
             }
         }
 
-        // Table full: evict start bucket locally (bounded O(1), no global GC lock)
+        // Reuse the first free bucket, or evict the start bucket if every entry is live.
+        let init_state = advance_state(FlowState::New, proto, tcp_flags);
+        let decision = evaluate(init_state);
+        if decision.0 == Verdict::Drop {
+            return ((0, init_state, 0), decision);
+        }
+        let target = first_free.unwrap_or(start);
+        self.active_flows += usize::from(first_free.is_some());
         let flow_id = ((shard_id as u32) << 16) | self.next_local_id;
         self.next_local_id += 1;
-        let init_state = advance_state(FlowState::New, proto, tcp_flags);
-        self.entries[start] = FlowEntry {
+        self.entries[target] = FlowEntry {
             occupied: true,
             hash,
             flow_id,
@@ -145,7 +160,7 @@ impl ConntrackShard {
             packets: 1,
             last_seen: now,
         };
-        (flow_id, init_state, 1)
+        ((flow_id, init_state, 1), decision)
     }
 }
 
@@ -240,52 +255,61 @@ impl RuleSet {
         dst_port: u16,
         state: FlowState,
     ) -> Verdict {
-        let mut i = 0;
-        while i < self.len {
-            if self.rules[i].matches(src_ip, dst_ip, proto, dst_port, state) {
-                return self.rules[i].action;
+        for rule in self.rules.iter().take(self.len) {
+            if rule.matches(src_ip, dst_ip, proto, dst_port, state) {
+                return rule.action;
             }
-            i += 1;
         }
         Verdict::Drop // default-deny
     }
 }
 
-/// Lock-free atomic snapshot hot-swap firewall:
-/// - Readers do a single `Acquire` load of `active_idx` (zero locks, never see torn rules).
-/// - Control plane writes the inactive slot and publishes with a single `Release` store.
+/// Two reusable snapshots. A publisher may reuse a slot after its readers finish.
+/// Publication tickets order concurrent writers; readers never wait for a writer to finish.
 pub struct AtomicFirewall {
-    active_idx: AtomicUsize,
     generation: AtomicU64,
+    next_ticket: AtomicU64,
+    readers: [AtomicUsize; 2],
     slots: [UnsafeCell<RuleSet>; 2],
 }
 
+// Only the serving publisher writes, and only to an inactive, unpinned slot.
 unsafe impl Sync for AtomicFirewall {}
+
+struct FirewallSnapshot<'a> {
+    rules: &'a RuleSet,
+    readers: &'a AtomicUsize,
+}
+
+impl Drop for FirewallSnapshot<'_> {
+    fn drop(&mut self) {
+        self.readers.fetch_sub(1, Ordering::SeqCst);
+    }
+}
 
 impl AtomicFirewall {
     pub const fn new(initial: RuleSet) -> Self {
         Self {
-            active_idx: AtomicUsize::new(0),
             generation: AtomicU64::new(initial.generation),
-            slots: [
-                UnsafeCell::new(initial),
-                UnsafeCell::new(RuleSet::empty(0)),
-            ],
+            next_ticket: AtomicU64::new(initial.generation),
+            readers: [AtomicUsize::new(0), AtomicUsize::new(0)],
+            slots: [UnsafeCell::new(initial), UnsafeCell::new(initial)],
         }
     }
 
-    /// Atomically publish a new compiled `RuleSet` snapshot (single Release store).
     pub fn publish(&self, mut next: RuleSet) -> u64 {
-        let cur = self.active_idx.load(Ordering::Relaxed);
-        let inactive = cur ^ 1;
-        let gen = self.generation.load(Ordering::Relaxed) + 1;
-        next.generation = gen;
-        unsafe {
-            *self.slots[inactive].get() = next;
+        let ticket = self.next_ticket.fetch_add(1, Ordering::Relaxed);
+        while self.generation.load(Ordering::SeqCst) != ticket {
+            core::hint::spin_loop();
         }
-        self.generation.store(gen, Ordering::Relaxed);
-        self.active_idx.store(inactive, Ordering::Release);
-        gen
+        next.generation = ticket.wrapping_add(1);
+        let idx = next.generation as usize & 1;
+        while self.readers[idx].load(Ordering::SeqCst) != 0 {
+            core::hint::spin_loop();
+        }
+        unsafe { *self.slots[idx].get() = next };
+        self.generation.store(next.generation, Ordering::SeqCst);
+        next.generation
     }
 
     #[inline]
@@ -297,14 +321,33 @@ impl AtomicFirewall {
         dst_port: u16,
         state: FlowState,
     ) -> (Verdict, u64) {
-        let idx = self.active_idx.load(Ordering::Acquire);
-        let rs = unsafe { &*self.slots[idx].get() };
-        (rs.evaluate(src_ip, dst_ip, proto, dst_port, state), rs.generation)
+        let snapshot = self.snapshot();
+        let rules = snapshot.rules;
+        (
+            rules.evaluate(src_ip, dst_ip, proto, dst_port, state),
+            rules.generation,
+        )
+    }
+
+    fn snapshot(&self) -> FirewallSnapshot<'_> {
+        loop {
+            let generation = self.generation();
+            let idx = generation as usize & 1;
+            self.readers[idx].fetch_add(1, Ordering::SeqCst);
+            // The pin and recheck must be ordered against both publication and the
+            // next writer's reader-count check before taking a Rust reference.
+            if self.generation() == generation {
+                return FirewallSnapshot {
+                    rules: unsafe { &*self.slots[idx].get() },
+                    readers: &self.readers[idx],
+                };
+            }
+            self.readers[idx].fetch_sub(1, Ordering::SeqCst);
+        }
     }
 
     pub fn generation(&self) -> u64 {
-        let idx = self.active_idx.load(Ordering::Acquire);
-        unsafe { (*self.slots[idx].get()).generation }
+        self.generation.load(Ordering::SeqCst)
     }
 }
 
@@ -327,6 +370,97 @@ mod tests {
             assert_eq!(p2, 2);
         }
         assert_eq!(shard.active_flows, 100);
+    }
+
+    #[test]
+    fn live_collision_survives_expiry_of_preceding_entry() {
+        let mut shard = ConntrackShard::new();
+        let first = FlowKey::canonical(1, 2, 100, 80, 6);
+        let second = FlowKey::canonical(1, 2, 101, 80, 6);
+        let hash = SHARD_MASK as u32;
+        shard.lookup_or_insert(0, first, hash, 6, 2, 0);
+        let (id, _, _) = shard.lookup_or_insert(0, second, hash, 6, 2, 1);
+        let now = FLOW_TIMEOUT_TICKS + 1;
+        for packets in 2..=3 {
+            let (found, _, count) = shard.lookup_or_insert(0, second, hash, 6, 2, now);
+            assert_eq!((found, count), (id, packets));
+            assert_eq!(shard.active_flows, 1);
+        }
+    }
+
+    #[test]
+    fn only_admitted_packets_change_tracking_state() {
+        let mut shard = ConntrackShard::new();
+        let key = FlowKey::canonical(1, 2, 100, 53, 17);
+        let hash = key.symmetric_hash();
+        let deny = |_| (Verdict::Drop, 1);
+        let allow = |_| (Verdict::Allow, 2);
+        let (flow, _) = shard.track(0, key, hash, 17, 0, 0, deny);
+        assert_eq!(flow, (0, FlowState::New, 0));
+        assert_eq!(shard.active_flows, 0);
+        let (first, _) = shard.track(0, key, hash, 17, 0, 1, allow);
+        let (dropped, _) = shard.track(0, key, hash, 17, 0, 2, deny);
+        assert_eq!(first, dropped);
+        let (reply, _) = shard.track(0, key, hash, 17, 0, 3, allow);
+        assert_eq!(reply, (first.0, FlowState::Established, 2));
+        assert_eq!(advance_state(FlowState::New, 6, 0x10), FlowState::New);
+    }
+
+    #[test]
+    fn full_shard_reuses_expired_bucket_before_evicting_live_flow() {
+        let mut shard = ConntrackShard::new();
+        let key = |port| FlowKey::canonical(1, 2, port, 80, 6);
+        let (first, _, _) = shard.lookup_or_insert(0, key(0), 0, 6, 2, 1);
+        for port in 1..SHARD_BUCKETS as u16 {
+            shard.lookup_or_insert(0, key(port), 0, 6, 2, 0);
+        }
+        let now = FLOW_TIMEOUT_TICKS + 1;
+        shard.lookup_or_insert(0, key(300), 0, 6, 2, now);
+        assert_eq!(shard.active_flows, 2);
+        assert_eq!(shard.lookup_or_insert(0, key(0), 0, 6, 2, now).0, first);
+    }
+
+    #[test]
+    fn reader_can_finish_on_old_generation_while_next_generation_is_live() {
+        extern crate std;
+        use std::thread;
+
+        let fw = AtomicFirewall::new(RuleSet::empty(0));
+        let held = fw.snapshot();
+        assert_eq!(fw.publish(RuleSet::empty(0)), 1);
+        thread::scope(|scope| {
+            let reuse = scope.spawn(|| fw.publish(RuleSet::empty(0)));
+            while fw.next_ticket.load(Ordering::Relaxed) != 2 {
+                thread::yield_now();
+            }
+            assert_eq!(fw.generation(), 1);
+            assert_eq!(held.rules.generation, 0);
+            drop(held);
+            assert_eq!(reuse.join().unwrap(), 2);
+        });
+    }
+
+    #[test]
+    fn concurrent_publishers_issue_distinct_generations() {
+        extern crate std;
+        use std::sync::Barrier;
+        use std::thread;
+
+        let fw = AtomicFirewall::new(RuleSet::empty(0));
+        let start = Barrier::new(3);
+        thread::scope(|scope| {
+            let publish = || {
+                start.wait();
+                fw.publish(RuleSet::empty(0))
+            };
+            let first = scope.spawn(publish);
+            let second = scope.spawn(publish);
+            start.wait();
+            let mut generations = [first.join().unwrap(), second.join().unwrap()];
+            generations.sort_unstable();
+            assert_eq!(generations, [1, 2]);
+        });
+        assert_eq!(fw.generation(), 2);
     }
 
     #[test]
