@@ -180,7 +180,7 @@ pub fn spawn(name: &'static str, elf_bytes: &[u8], grant_io_dma: bool, cpu_affin
         for i in 0..USER_STACK_PAGES {
             let frame = mm::alloc_frame();
             let va = USER_STACK_TOP - ((i + 1) * PAGE_SIZE) as u64;
-            mm::map_user_page(cr3, va, frame, true, false).expect("stack map");
+            mm::map_private_user_page(cr3, va, frame, true, false).expect("stack map");
         }
 
         with_cnodes(|c| {

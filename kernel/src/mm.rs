@@ -11,6 +11,9 @@ use shared::PAGE_SIZE;
 use crate::iommu;
 use crate::smp::SpinLock;
 
+// Software-available bit in a leaf PTE. The address space owns this frame.
+const PTE_PRIVATE: u64 = 1 << 9;
+
 const PHYS_ALLOC_START: u64 = 0x0080_0000; // 8 MiB
 const BITMAP_WORDS: usize = 476; // 476 * 64 = 30,464 frames (~119 MiB up to 127 MiB)
 const DEFAULT_PROC_QUOTA_FRAMES: usize = 256; // 1 MiB per Ring 3 process
@@ -167,13 +170,8 @@ pub fn destroy_user_address_space(proc_idx: usize, pml4_phys: u64) {
                     let pt = pt_phys as *const u64;
                     for pt_i in 0..512usize {
                         let e4 = *pt.add(pt_i);
-                        if (e4 & PTE_PRESENT) == 0 || (e4 & PTE_USER) == 0 {
-                            continue;
-                        }
-                        let pa = e4 & 0x000F_FFFF_FFFF_F000;
-                        // Only free private RAM frames (skip MMIO and refcounted SharedRegions)
-                        if (*(&raw const FRAME_ALLOC)).contains(pa) && !is_shared_phys(pa) {
-                            free_contiguous_unlocked(pa, 1);
+                        if e4 & (PTE_PRESENT | PTE_PRIVATE) == (PTE_PRESENT | PTE_PRIVATE) {
+                            free_contiguous_unlocked(e4 & PHYS_MASK, 1);
                         }
                     }
                     free_contiguous_unlocked(pt_phys, 1);
@@ -320,7 +318,7 @@ pub fn write_user_u64_phys(pml4_phys: u64, user_ptr: u64, val: u64) -> bool {
 
 /// Map a 4 KiB physical page into a user process's CR3, enforcing `kernel_model`
 /// spatial boundary and hardware W^X (PTE_NX) invariants.
-pub fn map_user_page(
+pub fn map_private_user_page(
     pml4_phys: u64,
     vaddr: u64,
     paddr: u64,
@@ -330,7 +328,7 @@ pub fn map_user_page(
     let validated = validate_user_mapping(vaddr, writable, executable).map_err(|_| -22i64)?;
 
     let _g = MM_LOCK.lock();
-    let mut flags = PTE_PRESENT | PTE_USER;
+    let mut flags = PTE_PRESENT | PTE_USER | PTE_PRIVATE;
     if validated.writable {
         flags |= PTE_WRITABLE;
     }
@@ -447,19 +445,6 @@ static mut SHARED_REGIONS: [SharedRegion; MAX_SHARED_REGIONS] = [SharedRegion {
     dma_mapped: false,
     active: false,
 }; MAX_SHARED_REGIONS];
-
-unsafe fn is_shared_phys(pa: u64) -> bool {
-    let regions = &*(&raw const SHARED_REGIONS);
-    for r in regions.iter() {
-        if r.active {
-            let end = r.phys_base + (r.num_pages * PAGE_SIZE) as u64;
-            if pa >= r.phys_base && pa < end {
-                return true;
-            }
-        }
-    }
-    false
-}
 
 /// Reserve the region, quota, DMA domain and complete VA window as one operation.
 pub fn create_shared_region(
