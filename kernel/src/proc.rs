@@ -59,7 +59,6 @@ pub struct Process {
     pub name: &'static str,
     pub state: ProcState,
     pub cr3: u64,
-    pub has_dma: bool,
     pub io_range: Option<(u16, u16)>,
     pub exit_code: u64,
     pub frame: TrapFrame,
@@ -74,7 +73,6 @@ impl Process {
             name: "",
             state: ProcState::Empty,
             cr3: 0,
-            has_dma: false,
             io_range: None,
             exit_code: 0,
             frame: TrapFrame {
@@ -125,18 +123,49 @@ pub fn with_cnodes<R, F: FnOnce(&mut CNodeTable<MAX_PROCS, CNODE_SLOTS>) -> R>(f
     unsafe { f(&mut *(&raw mut CNODES)) }
 }
 
-pub fn pid_to_idx(pid: u64) -> Option<usize> {
-    if pid == 0 {
-        return None;
-    }
-    let idx = (pid - 1) as usize;
-    unsafe {
-        if idx < PROC_COUNT && PROCS[idx].state == ProcState::Runnable {
-            Some(idx)
-        } else {
-            None
+/// Hold the CNode lock from the liveness check until the destination slot owns its reference.
+pub fn grant_cap(src: usize, slot: usize, pid: u64, rights: u32) -> Result<usize, i64> {
+    with_cnodes(|nodes| {
+        let dst = pid.checked_sub(1).ok_or(-3i64)? as usize;
+        unsafe {
+            if dst >= PROC_COUNT || PROCS[dst].state != ProcState::Runnable {
+                return Err(-3);
+            }
         }
+        let new_slot = nodes.grant(src, slot, dst, rights).map_err(|_| -13i64)?;
+        if let Ok(entry) = nodes.lookup(dst, new_slot, ObjKind::Shmem, 0) {
+            mm::update_shmem_cap(entry.obj_id, true);
+        }
+        Ok(new_slot)
+    })
+}
+
+fn release_cap(
+    nodes: &mut CNodeTable<MAX_PROCS, CNODE_SLOTS>,
+    idx: usize,
+    slot: usize,
+) -> Result<(), kernel_model::CapError> {
+    let shmem = nodes.lookup(idx, slot, ObjKind::Shmem, 0);
+    nodes.revoke(idx, slot)?;
+    if let Ok(entry) = shmem {
+        mm::update_shmem_cap(entry.obj_id, false);
     }
+    Ok(())
+}
+
+pub fn revoke_cap(idx: usize, slot: usize) -> Result<(), kernel_model::CapError> {
+    with_cnodes(|nodes| release_cap(nodes, idx, slot))
+}
+
+fn finish_process(idx: usize, state: ProcState, code: u64) {
+    with_cnodes(|nodes| unsafe {
+        PROCS[idx].state = state;
+        PROCS[idx].exit_code = code;
+        for slot in 0..CNODE_SLOTS {
+            let _ = release_cap(nodes, idx, slot);
+        }
+    });
+    mm::destroy_user_address_space(idx, unsafe { PROCS[idx].cr3 });
 }
 
 pub fn spawn(name: &'static str, elf_bytes: &[u8], grant_io_dma: bool, cpu_affinity: usize) -> u64 {
@@ -170,7 +199,6 @@ pub fn spawn(name: &'static str, elf_bytes: &[u8], grant_io_dma: bool, cpu_affin
             name,
             state: ProcState::Runnable,
             cr3,
-            has_dma: grant_io_dma,
             io_range,
             exit_code: 0,
             frame: TrapFrame {
@@ -196,9 +224,9 @@ pub fn spawn(name: &'static str, elf_bytes: &[u8], grant_io_dma: bool, cpu_affin
     }
 }
 
-pub fn current() -> &'static mut Process {
+pub fn current() -> &'static Process {
     let cpu = smp::current_cpu_id();
-    unsafe { &mut PROCS[CURRENT_IDX[cpu]] }
+    unsafe { &PROCS[CURRENT_IDX[cpu]] }
 }
 
 pub fn on_timer_tick(frame: &mut TrapFrame) {
@@ -217,11 +245,7 @@ pub fn kill_current_and_schedule(frame: &mut TrapFrame, code: u64) {
     let cpu = smp::current_cpu_id();
     unsafe {
         let cur = CURRENT_IDX[cpu];
-        let old_cr3 = PROCS[cur].cr3;
-        PROCS[cur].state = ProcState::Killed;
-        PROCS[cur].exit_code = code;
-        with_cnodes(|c| c.clear_proc(cur));
-        mm::destroy_user_address_space(cur, old_cr3);
+        finish_process(cur, ProcState::Killed, code);
         schedule_next(cpu, frame);
     }
 }
@@ -232,11 +256,7 @@ pub fn schedule(frame: &mut TrapFrame, exiting: bool, exit_code: u64) {
         let cur = CURRENT_IDX[cpu];
         PROCS[cur].frame = *frame;
         if exiting {
-            let old_cr3 = PROCS[cur].cr3;
-            PROCS[cur].state = ProcState::Exited;
-            PROCS[cur].exit_code = exit_code;
-            with_cnodes(|c| c.clear_proc(cur));
-            mm::destroy_user_address_space(cur, old_cr3);
+            finish_process(cur, ProcState::Exited, exit_code);
             kprintln!(
                 "[RING0] cpu={} pid={} ({}) exited with code {} (address space reclaimed)",
                 cpu,
