@@ -248,7 +248,7 @@ extern "C" fn syscall_dispatch(frame: &mut TrapFrame) {
             proc::schedule(frame, false, 0);
         }
         SYS_LOG => {
-            let mut buf = [0u8; LOG_BUFFER_BYTES];
+            let mut buf = [0u8; 512];
             let len = (a1 as usize).min(buf.len());
             if !copy_from_user(&mut buf[..len], a0) {
                 frame.rax = (-14i64) as u64;
