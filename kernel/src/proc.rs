@@ -5,7 +5,7 @@ use shared::PAGE_SIZE;
 
 use crate::apic;
 use crate::elf;
-use crate::gdt::{self, USER_CS, USER_DS};
+use crate::gdt::{USER_CS, USER_DS};
 use crate::iommu;
 use crate::kprintln;
 use crate::mm;
@@ -59,7 +59,6 @@ pub struct Process {
     pub name: &'static str,
     pub state: ProcState,
     pub cr3: u64,
-    pub io_range: Option<(u16, u16)>,
     pub exit_code: u64,
     pub frame: TrapFrame,
 }
@@ -73,7 +72,6 @@ impl Process {
             name: "",
             state: ProcState::Empty,
             cr3: 0,
-            io_range: None,
             exit_code: 0,
             frame: TrapFrame {
                 r15: 0,
@@ -189,7 +187,6 @@ pub fn spawn(name: &'static str, elf_bytes: &[u8], grant_io_dma: bool, cpu_affin
                 let _ = c.mint(idx, ObjKind::IoPort, 0, RIGHT_IO_PORT | RIGHT_DMA);
             }
         });
-        let io_range: Option<(u16, u16)> = None;
         let rflags: u64 = 0x202;
         let pid = (idx + 1) as u64;
         PROCS[idx] = Process {
@@ -199,7 +196,6 @@ pub fn spawn(name: &'static str, elf_bytes: &[u8], grant_io_dma: bool, cpu_affin
             name,
             state: ProcState::Runnable,
             cr3,
-            io_range,
             exit_code: 0,
             frame: TrapFrame {
                 rip: entry,
@@ -212,13 +208,12 @@ pub fn spawn(name: &'static str, elf_bytes: &[u8], grant_io_dma: bool, cpu_affin
         };
 
         kprintln!(
-            "[RING0] spawned pid={} name={} cpu={} cr3={:#x} pcid={} iopl=0 iopb={:?}",
+            "[RING0] spawned pid={} name={} cpu={} cr3={:#x} pcid={} iopl=0 iopb=all-deny",
             pid,
             name,
             cpu_affinity,
             cr3,
-            if syscall::pcid_enabled() { pid } else { 0 },
-            io_range
+            if syscall::pcid_enabled() { pid } else { 0 }
         );
         pid
     }
@@ -254,7 +249,6 @@ pub fn schedule(frame: &mut TrapFrame, exiting: bool, exit_code: u64) {
     let cpu = smp::current_cpu_id();
     unsafe {
         let cur = CURRENT_IDX[cpu];
-        PROCS[cur].frame = *frame;
         if exiting {
             finish_process(cur, ProcState::Exited, exit_code);
             kprintln!(
@@ -274,8 +268,13 @@ unsafe fn schedule_next(cpu: usize, frame: &mut TrapFrame) {
     for step in 1..=PROC_COUNT {
         let cand = (cur + step) % PROC_COUNT;
         if PROCS[cand].cpu_affinity == cpu && PROCS[cand].state == ProcState::Runnable {
+            if cand == cur {
+                return; // The live trap frame already resumes this process.
+            }
+            if PROCS[cur].state == ProcState::Runnable {
+                PROCS[cur].frame = *frame;
+            }
             CURRENT_IDX[cpu] = cand;
-            gdt::apply_iopb(cpu, PROCS[cand].io_range);
             syscall::set_user_cr3(PROCS[cand].cr3_with_pcid());
             *frame = PROCS[cand].frame;
             return;
@@ -333,7 +332,6 @@ pub fn start_first_process_on_cpu(cpu: usize) -> ! {
         for idx in 0..PROC_COUNT {
             if PROCS[idx].cpu_affinity == cpu && PROCS[idx].state == ProcState::Runnable {
                 CURRENT_IDX[cpu] = idx;
-                gdt::apply_iopb(cpu, PROCS[idx].io_range);
                 syscall::set_user_cr3(PROCS[idx].cr3_with_pcid());
                 enter_first_user(&raw const PROCS[idx].frame);
             }
